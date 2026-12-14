@@ -66,7 +66,16 @@ export default function ChaiStallExperience({
   if (full) {
     return (
       <div className="fixed inset-0 z-[100] bg-stone-950">
-        <TeaStallScene3D key="full" {...sceneProps} fullscreen onClose={() => setFull(false)} />
+        <TeaStallScene3D
+          key="full"
+          {...sceneProps}
+          fullscreen
+          onClose={() => setFull(false)}
+          onSwitchToEntry={() => {
+            setFull(false);
+            sceneProps.onSwitchToEntry?.();
+          }}
+        />
         {showAdd && (
           <div className="absolute left-1/2 -translate-x-1/2 bottom-20 sm:bottom-[4.5rem] w-[min(94vw,560px)] z-10">
             <QuickAddButtons {...addProps} dense />

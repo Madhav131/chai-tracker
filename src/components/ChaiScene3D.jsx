@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
+import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import { Coffee, RotateCw, Sparkles } from "lucide-react";
 
 /**
@@ -191,9 +192,15 @@ export default function ChaiScene3D({
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.15;
+    renderer.toneMappingExposure = 1.1;
 
     container.appendChild(renderer.domElement);
+
+    // soft studio reflections → glossy glaze, brass & steel look real instead of flat
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    const envRT = pmrem.fromScene(new RoomEnvironment(), 0.04);
+    scene.environment = envRT.texture;
+    if ("environmentIntensity" in scene) scene.environmentIntensity = 0.6;
 
     // Track resources for clean disposal
     const geometries = [];
@@ -575,6 +582,8 @@ export default function ChaiScene3D({
       geometries.forEach((g) => g.dispose());
       materials.forEach((m) => m.dispose());
       textures.forEach((t) => t.dispose());
+      envRT.dispose();
+      pmrem.dispose();
       renderer.dispose();
 
       if (domEl.parentNode === container) {
