@@ -29,10 +29,12 @@ import {
   CloudOff,
   Lock,
   Unlock,
-  Store
+  Store,
+  LogIn,
+  LogOut,
+  X
 } from "lucide-react";
-import { db, isFirebaseConfigured } from "./firebase";
-import { doc, onSnapshot, setDoc, deleteDoc } from "firebase/firestore";
+import { supabase, isSupabaseConfigured } from "./supabase";
 
 // Month names in English & Gujarati
 const MONTHS_EN = [
@@ -104,37 +106,114 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [isCloudSyncing, setIsCloudSyncing] = useState(false);
 
-  // Sync settings with Firestore
-  useEffect(() => {
-    if (!isFirebaseConfigured || !db) return;
+  // Supabase Auth State (guests = view-only, logged-in = full edit)
+  const [session, setSession] = useState(null);
+  const [showLoginModal, setShowLoginModal] = useState(false);
+  const [loginEmail, setLoginEmail] = useState("");
+  const [loginPassword, setLoginPassword] = useState("");
+  const [loginError, setLoginError] = useState("");
+  const [loginLoading, setLoginLoading] = useState(false);
 
-    const settingsRef = doc(db, "chai_tracker", "app_settings");
-    const unsubscribe = onSnapshot(settingsRef, (docSnap) => {
-      if (docSnap.exists()) {
-        const data = docSnap.data();
-        if (data.ratePerCup !== undefined) {
-          setRatePerCup(data.ratePerCup);
-          localStorage.setItem("chai_tracker_rate", data.ratePerCup);
-        }
-        if (data.officeName !== undefined) {
-          setOfficeName(data.officeName);
-          localStorage.setItem("chai_tracker_office", data.officeName);
-        }
-        if (data.vendorName !== undefined) {
-          setVendorName(data.vendorName);
-          localStorage.setItem("chai_tracker_vendor", data.vendorName);
-        }
-      }
-    }, (err) => {
-      console.error("Firestore settings sync error:", err);
+  const isAuthenticated = Boolean(session);
+  const canEdit = isMonthUnlocked && (!isSupabaseConfigured || isAuthenticated);
+
+  useEffect(() => {
+    if (!isSupabaseConfigured || !supabase) return;
+
+    supabase.auth.getSession().then(({ data }) => {
+      setSession(data?.session ?? null);
     });
 
-    return () => unsubscribe();
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      setSession(nextSession);
+    });
+
+    return () => {
+      listener?.subscription?.unsubscribe();
+    };
+  }, []);
+
+  const handleLogin = async (e) => {
+    e.preventDefault();
+    if (!supabase) return;
+    setLoginError("");
+    setLoginLoading(true);
+    const { error } = await supabase.auth.signInWithPassword({
+      email: loginEmail.trim(),
+      password: loginPassword,
+    });
+    setLoginLoading(false);
+    if (error) {
+      setLoginError(error.message);
+    } else {
+      setShowLoginModal(false);
+      setLoginPassword("");
+    }
+  };
+
+  const handleLogout = async () => {
+    if (!supabase) return;
+    await supabase.auth.signOut();
+  };
+
+  // Sync settings (Supabase primary if configured, else Firestore)
+  useEffect(() => {
+    if (isSupabaseConfigured && supabase) {
+      const fetchSettings = async () => {
+        const { data, error } = await supabase
+          .from("app_settings")
+          .select("*")
+          .eq("id", "app_settings")
+          .maybeSingle();
+        if (!error && data) {
+          if (data.rate_per_cup !== undefined) {
+            setRatePerCup(Number(data.rate_per_cup));
+            localStorage.setItem("chai_tracker_rate", data.rate_per_cup);
+          }
+          if (data.office_name !== undefined) {
+            setOfficeName(data.office_name);
+            localStorage.setItem("chai_tracker_office", data.office_name);
+          }
+          if (data.vendor_name !== undefined) {
+            setVendorName(data.vendor_name);
+            localStorage.setItem("chai_tracker_vendor", data.vendor_name);
+          }
+        }
+      };
+      fetchSettings();
+
+      const channel = supabase
+        .channel("app_settings_changes")
+        .on(
+          "postgres_changes",
+          { event: "*", schema: "public", table: "app_settings", filter: "id=eq.app_settings" },
+          (payload) => {
+            const data = payload.new;
+            if (!data) return;
+            if (data.rate_per_cup !== undefined) {
+              setRatePerCup(Number(data.rate_per_cup));
+              localStorage.setItem("chai_tracker_rate", data.rate_per_cup);
+            }
+            if (data.office_name !== undefined) {
+              setOfficeName(data.office_name);
+              localStorage.setItem("chai_tracker_office", data.office_name);
+            }
+            if (data.vendor_name !== undefined) {
+              setVendorName(data.vendor_name);
+              localStorage.setItem("chai_tracker_vendor", data.vendor_name);
+            }
+          }
+        )
+        .subscribe();
+
+      return () => {
+        supabase.removeChannel(channel);
+      };
+    }
   }, []);
 
   // Load / Real-time sync data when year/month changes
   useEffect(() => {
-    // 1. Initial load from localStorage
     try {
       const saved = localStorage.getItem(storageKey);
       setMonthData(saved ? JSON.parse(saved) : {});
@@ -142,33 +221,49 @@ export default function App() {
       setMonthData({});
     }
 
-    // 2. Real-time sync from Firestore if enabled
-    if (isFirebaseConfigured && db) {
+    if (isSupabaseConfigured && supabase) {
       setIsCloudSyncing(true);
-      const monthDocRef = doc(db, "chai_records", monthDocId);
-      const unsubscribe = onSnapshot(monthDocRef, (docSnap) => {
+      const fetchMonth = async () => {
+        const { data, error } = await supabase
+          .from("chai_records")
+          .select("days")
+          .eq("month_id", monthDocId)
+          .maybeSingle();
         setIsCloudSyncing(false);
-        if (docSnap.exists()) {
-          const cloudData = docSnap.data()?.days || {};
+        if (!error) {
+          const cloudData = data?.days || {};
           setMonthData(cloudData);
           localStorage.setItem(storageKey, JSON.stringify(cloudData));
-        } else {
-          // If no document exists yet in Firestore for this month, reset to empty
-          setMonthData({});
-          localStorage.setItem(storageKey, JSON.stringify({}));
         }
-      }, (err) => {
-        setIsCloudSyncing(false);
-        console.error("Firestore month sync error:", err);
-      });
+      };
+      fetchMonth();
 
-      return () => unsubscribe();
+      const channel = supabase
+        .channel(`chai_records_${monthDocId}`)
+        .on(
+          "postgres_changes",
+          { event: "*", schema: "public", table: "chai_records", filter: `month_id=eq.${monthDocId}` },
+          (payload) => {
+            if (payload.eventType === "DELETE") {
+              setMonthData({});
+              localStorage.setItem(storageKey, JSON.stringify({}));
+            } else if (payload.new?.days) {
+              setMonthData(payload.new.days);
+              localStorage.setItem(storageKey, JSON.stringify(payload.new.days));
+            }
+          }
+        )
+        .subscribe();
+
+      return () => {
+        supabase.removeChannel(channel);
+      };
     }
   }, [storageKey, monthDocId]);
 
-  // Save data to localStorage and Firestore
+  // Save data to localStorage and Supabase/Firestore
   const updateDay = async (day, field, value) => {
-    if (!isMonthUnlocked) return;
+    if (!canEdit) return;
     const numVal = Math.max(0, parseInt(value, 10) || 0);
     const updated = {
       ...monthData,
@@ -181,18 +276,16 @@ export default function App() {
     setMonthData(updated);
     localStorage.setItem(storageKey, JSON.stringify(updated));
 
-    if (isFirebaseConfigured && db) {
-      try {
-        const monthDocRef = doc(db, "chai_records", monthDocId);
-        await setDoc(monthDocRef, { days: updated, updatedAt: new Date().toISOString() }, { merge: true });
-      } catch (err) {
-        console.error("Firestore save error:", err);
-      }
+    if (isSupabaseConfigured && supabase) {
+      const { error } = await supabase
+        .from("chai_records")
+        .upsert({ month_id: monthDocId, days: updated, updated_at: new Date().toISOString() });
+      if (error) console.error("Supabase save error:", error);
     }
   };
 
   const incrementDay = (day, field, delta = 1) => {
-    if (!isMonthUnlocked) return;
+    if (!canEdit) return;
     const current = monthData[day]?.[field] || 0;
     const nextVal = Math.max(0, current + delta);
     updateDay(day, field, nextVal);
@@ -262,11 +355,11 @@ export default function App() {
 
   // Quick fill helper
   const fillDefaultWeekday = async (morningCups = 2, afternoonCups = 2) => {
-    if (!isMonthUnlocked) {
+    if (!canEdit) {
       alert(
         lang === "en"
-          ? "Please unlock this month to use auto-fill."
-          : "ઓટો-ફીલ કરવા માટે કૃપા કરીને આ મહિનો અનલૉક કરો."
+          ? "Please login & unlock this month to use auto-fill."
+          : "ઓટો-ફીલ કરવા માટે કૃપા કરીને લૉગિન કરો અને મહિનો અનલૉક કરો."
       );
       return;
     }
@@ -289,22 +382,20 @@ export default function App() {
     setMonthData(updated);
     localStorage.setItem(storageKey, JSON.stringify(updated));
 
-    if (isFirebaseConfigured && db) {
-      try {
-        const monthDocRef = doc(db, "chai_records", monthDocId);
-        await setDoc(monthDocRef, { days: updated, updatedAt: new Date().toISOString() }, { merge: true });
-      } catch (err) {
-        console.error("Firestore fill weekday error:", err);
-      }
+    if (isSupabaseConfigured && supabase) {
+      const { error } = await supabase
+        .from("chai_records")
+        .upsert({ month_id: monthDocId, days: updated, updated_at: new Date().toISOString() });
+      if (error) console.error("Supabase fill weekday error:", error);
     }
   };
 
   const clearMonthData = async () => {
-    if (!isMonthUnlocked) {
+    if (!canEdit) {
       alert(
         lang === "en"
-          ? "Please unlock this month to reset data."
-          : "ડેટા સાફ કરવા માટે કૃપા કરીને આ મહિનો અનલૉક કરો."
+          ? "Please login & unlock this month to reset data."
+          : "ડેટા સાફ કરવા માટે કૃપા કરીને લૉગિન કરો અને મહિનો અનલૉક કરો."
       );
       return;
     }
@@ -316,35 +407,51 @@ export default function App() {
       setMonthData({});
       localStorage.removeItem(storageKey);
 
-      if (isFirebaseConfigured && db) {
-        try {
-          const monthDocRef = doc(db, "chai_records", monthDocId);
-          await deleteDoc(monthDocRef);
-        } catch (err) {
-          console.error("Firestore delete error:", err);
-        }
+      if (isSupabaseConfigured && supabase) {
+        const { error } = await supabase.from("chai_records").delete().eq("month_id", monthDocId);
+        if (error) console.error("Supabase delete error:", error);
       }
     }
   };
 
   const updateSettingValue = async (key, val) => {
+    if (isSupabaseConfigured && !isAuthenticated) return;
+
     if (key === "rate") {
       setRatePerCup(val);
       localStorage.setItem("chai_tracker_rate", val);
-      if (isFirebaseConfigured && db) {
-        setDoc(doc(db, "chai_tracker", "app_settings"), { ratePerCup: val }, { merge: true }).catch(console.error);
+      if (isSupabaseConfigured && supabase) {
+        await supabase.from("app_settings").upsert({
+          id: "app_settings",
+          rate_per_cup: val,
+          office_name: officeName,
+          vendor_name: vendorName,
+          updated_at: new Date().toISOString(),
+        });
       }
     } else if (key === "office") {
       setOfficeName(val);
       localStorage.setItem("chai_tracker_office", val);
-      if (isFirebaseConfigured && db) {
-        setDoc(doc(db, "chai_tracker", "app_settings"), { officeName: val }, { merge: true }).catch(console.error);
+      if (isSupabaseConfigured && supabase) {
+        await supabase.from("app_settings").upsert({
+          id: "app_settings",
+          rate_per_cup: ratePerCup,
+          office_name: val,
+          vendor_name: vendorName,
+          updated_at: new Date().toISOString(),
+        });
       }
     } else if (key === "vendor") {
       setVendorName(val);
       localStorage.setItem("chai_tracker_vendor", val);
-      if (isFirebaseConfigured && db) {
-        setDoc(doc(db, "chai_tracker", "app_settings"), { vendorName: val }, { merge: true }).catch(console.error);
+      if (isSupabaseConfigured && supabase) {
+        await supabase.from("app_settings").upsert({
+          id: "app_settings",
+          rate_per_cup: ratePerCup,
+          office_name: officeName,
+          vendor_name: val,
+          updated_at: new Date().toISOString(),
+        });
       }
     }
   };
@@ -413,20 +520,20 @@ export default function App() {
             {/* Cloud Sync Status Badge */}
             <div
               className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border ${
-                isFirebaseConfigured
+                isSupabaseConfigured
                   ? "bg-emerald-950/80 text-emerald-300 border-emerald-700/60"
                   : "bg-amber-950/80 text-amber-300 border-amber-700/60"
               }`}
               title={
-                isFirebaseConfigured
-                  ? "Firebase Firestore Connected (Real-time Cloud Sync)"
-                  : "Local Mode (Saved in this browser only). Configure Firebase in .env to sync across all office devices."
+                isSupabaseConfigured
+                  ? "Supabase Connected (Real-time Sync)"
+                  : "Local Mode (Saved in this browser only)."
               }
             >
-              {isFirebaseConfigured ? (
+              {isSupabaseConfigured ? (
                 <>
                   <Cloud className="w-3.5 h-3.5 text-emerald-400" />
-                  <span>{isCloudSyncing ? "Syncing..." : (lang === "en" ? "Cloud Sync" : "ક્લાઉડ સિન્ક")}</span>
+                  <span>{isCloudSyncing ? "Syncing..." : "Supabase"}</span>
                 </>
               ) : (
                 <>
@@ -435,6 +542,28 @@ export default function App() {
                 </>
               )}
             </div>
+
+            {/* Auth Button (Supabase Login / Logout) */}
+            {isSupabaseConfigured && (
+              isAuthenticated ? (
+                <button
+                  onClick={handleLogout}
+                  className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-700/80 hover:bg-emerald-600 text-white text-xs font-bold rounded-xl border border-emerald-400/50 transition-all shadow-sm"
+                  title={session?.user?.email || "Logged in"}
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>{lang === "en" ? "Logout" : "લૉગઆઉટ"}</span>
+                </button>
+              ) : (
+                <button
+                  onClick={() => setShowLoginModal(true)}
+                  className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-500 hover:bg-amber-400 text-stone-950 text-xs font-black rounded-xl border border-amber-300 transition-all shadow-sm"
+                >
+                  <LogIn className="w-3.5 h-3.5" />
+                  <span>{lang === "en" ? "Login to Edit" : "એડિટ માટે લૉગિન"}</span>
+                </button>
+              )
+            )}
 
             <button
               onClick={() => setLang((prev) => (prev === "en" ? "gu" : "en"))}
@@ -575,6 +704,67 @@ export default function App() {
         </div>
       </header>
 
+      {/* Login Modal (Supabase Auth) */}
+      {showLoginModal && (
+        <div className="fixed inset-0 z-[120] bg-stone-950/75 backdrop-blur-sm flex items-center justify-center p-4 no-print">
+          <div className="w-full max-w-sm bg-white rounded-3xl shadow-2xl border border-amber-300 p-6">
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="text-lg font-black text-stone-900 flex items-center gap-2">
+                <LogIn className="w-5 h-5 text-amber-600" />
+                <span>{lang === "en" ? "Admin / Staff Login" : "એડમિન / સ્ટાફ લૉગિન"}</span>
+              </h3>
+              <button
+                onClick={() => setShowLoginModal(false)}
+                className="p-1.5 rounded-xl text-slate-500 hover:bg-slate-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600 mb-4">
+              {lang === "en"
+                ? "Login to add or edit daily tea entries. Guests can only view."
+                : "રોજની ચા એન્ટ્રી ઉમેરવા અથવા બદલવા માટે લૉગિન કરો."}
+            </p>
+            <form onSubmit={handleLogin} className="space-y-3">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">Email</label>
+                <input
+                  type="email"
+                  required
+                  value={loginEmail}
+                  onChange={(e) => setLoginEmail(e.target.value)}
+                  placeholder="admin@office.com"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-sm outline-none focus:ring-2 focus:ring-amber-500"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">Password</label>
+                <input
+                  type="password"
+                  required
+                  value={loginPassword}
+                  onChange={(e) => setLoginPassword(e.target.value)}
+                  placeholder="••••••••"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-sm outline-none focus:ring-2 focus:ring-amber-500"
+                />
+              </div>
+              {loginError && (
+                <div className="text-xs font-semibold text-rose-600 bg-rose-50 border border-rose-200 rounded-xl p-2.5">
+                  {loginError}
+                </div>
+              )}
+              <button
+                type="submit"
+                disabled={loginLoading}
+                className="w-full py-2.5 bg-gradient-to-r from-amber-600 to-orange-600 hover:from-amber-700 hover:to-orange-700 disabled:opacity-60 text-white font-black text-sm rounded-xl shadow-md transition"
+              >
+                {loginLoading ? "Logging in..." : lang === "en" ? "Login" : "લૉગિન કરો"}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* Settings Modal */}
       {showSettings && (
         <div className="max-w-7xl mx-auto px-4 sm:px-6 my-4 no-print">
@@ -628,28 +818,26 @@ export default function App() {
               </div>
             </div>
 
-            {/* Cloud Database Status Info */}
-            <div className="mt-3 p-3 bg-amber-100/70 border border-amber-300 rounded-xl flex items-center justify-between text-xs text-amber-900">
+            {/* Cloud Database Status */}
+            <div className="mt-3 p-3 bg-amber-100/70 border border-amber-300 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900">
               <div className="flex items-center gap-2">
-                {isFirebaseConfigured ? (
+                {isSupabaseConfigured ? (
                   <Cloud className="w-4 h-4 text-emerald-600 shrink-0" />
                 ) : (
                   <CloudOff className="w-4 h-4 text-amber-600 shrink-0" />
                 )}
                 <span>
-                  {isFirebaseConfigured
-                    ? (lang === "en"
-                        ? "🟢 Firebase Firestore Connected: All changes are synced in real-time across all office devices."
-                        : "🟢 Firebase Firestore કનેક્ટેડ: તમામ ફેરફારો ઓફિસના દરેક ડિવાઇસ પર રીયલ-ટાઇમ અપડેટ થાય છે.")
-                    : (lang === "en"
-                        ? "🟡 Local Storage Mode: To sync between multiple PCs/phones, add your Firebase keys in .env file."
-                        : "🟡 લોકલ સ્ટોરેજ મોડ: બીજા PC કે મોબાઈલ સાથે સિન્ક કરવા માટે .env ફાઈલમાં Firebase કી ઉમેરો.")}
+                  {isSupabaseConfigured
+                    ? (isAuthenticated
+                        ? `🟢 Supabase Connected (${session?.user?.email}) — Edit Access Enabled`
+                        : "🔒 Supabase View-Only Mode — Login to add or edit entries.")
+                    : "🟡 Local Storage Mode."}
                 </span>
               </div>
             </div>
 
             <div className="mt-4 pt-3 border-t border-amber-200 flex flex-wrap items-center justify-between gap-2">
-              {isMonthUnlocked ? (
+              {canEdit ? (
                 <div className="flex gap-2 flex-wrap">
                   <button
                     onClick={() => fillDefaultWeekday(2, 2)}
@@ -732,7 +920,7 @@ export default function App() {
                 ratePerCup={ratePerCup}
                 monthCups={totals.grandTotalCups}
                 lang={lang}
-                canEdit={isCurrentMonthThisMonth && isMonthUnlocked}
+                canEdit={isCurrentMonthThisMonth && canEdit}
                 onQuickAddMorning={() => incrementDay(currentTodayDate, "morning", 1)}
                 onQuickSubMorning={() => incrementDay(currentTodayDate, "morning", -1)}
                 onQuickAddAfternoon={() => incrementDay(currentTodayDate, "afternoon", 1)}
@@ -827,7 +1015,7 @@ export default function App() {
         </div>
 
         {/* Quick Today Logger Card */}
-        {isCurrentMonthThisMonth && (
+        {isCurrentMonthThisMonth && canEdit && (
           <div className="mb-6 bg-white border border-amber-300 rounded-2xl p-4 shadow-sm flex flex-wrap items-center justify-between gap-4 no-print">
             <div className="flex items-center gap-3">
               <div className="w-11 h-11 rounded-2xl bg-amber-500 text-stone-950 font-black text-xl flex items-center justify-center shadow-md">
@@ -1072,7 +1260,7 @@ export default function App() {
                             </td>
                             {/* Morning Box */}
                             <td className="py-1.5 px-2 bg-orange-50/30">
-                              {isMonthUnlocked ? (
+                              {canEdit ? (
                                 <div className="flex items-center justify-center gap-1">
                                   <button
                                     type="button"
@@ -1111,7 +1299,7 @@ export default function App() {
                             </td>
                             {/* Afternoon Box */}
                             <td className="py-1.5 px-2 bg-sky-50/30">
-                              {isMonthUnlocked ? (
+                              {canEdit ? (
                                 <div className="flex items-center justify-center gap-1">
                                   <button
                                     type="button"
@@ -1240,7 +1428,7 @@ export default function App() {
                             </td>
                             {/* Morning Box */}
                             <td className="py-1.5 px-2 bg-orange-50/30">
-                              {isMonthUnlocked ? (
+                              {canEdit ? (
                                 <div className="flex items-center justify-center gap-1">
                                   <button
                                     type="button"
@@ -1279,7 +1467,7 @@ export default function App() {
                             </td>
                             {/* Afternoon Box */}
                             <td className="py-1.5 px-2 bg-sky-50/30">
-                              {isMonthUnlocked ? (
+                              {canEdit ? (
                                 <div className="flex items-center justify-center gap-1">
                                   <button
                                     type="button"
@@ -1447,7 +1635,7 @@ export default function App() {
                         </td>
                         {/* Morning */}
                         <td className="py-2 px-3 text-center bg-orange-50/20">
-                          {isMonthUnlocked ? (
+                          {canEdit ? (
                             <div className="inline-flex items-center gap-1.5">
                               <button
                                 onClick={() => incrementDay(day, "morning", -1)}
@@ -1484,7 +1672,7 @@ export default function App() {
                         </td>
                         {/* Afternoon */}
                         <td className="py-2 px-3 text-center bg-sky-50/20">
-                          {isMonthUnlocked ? (
+                          {canEdit ? (
                             <div className="inline-flex items-center gap-1.5">
                               <button
                                 onClick={() => incrementDay(day, "afternoon", -1)}
