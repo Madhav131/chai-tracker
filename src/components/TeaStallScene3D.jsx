@@ -26,9 +26,11 @@ const LOOK = {
 function isWebGLAvailable() {
   try {
     const canvas = document.createElement("canvas");
+    const opts = { failIfMajorPerformanceCaveat: false };
     return Boolean(
-      window.WebGLRenderingContext &&
-      (canvas.getContext("webgl") || canvas.getContext("experimental-webgl"))
+      canvas.getContext("webgl2", opts) ||
+        canvas.getContext("webgl", opts) ||
+        canvas.getContext("experimental-webgl", opts)
     );
   } catch {
     return false;
@@ -2573,7 +2575,7 @@ export default function TeaStallScene3D({
     ratePerCup
   };
 
-  const [webglSupported] = useState(() => isWebGLAvailable());
+  const [webglSupported, setWebglSupported] = useState(() => isWebGLAvailable());
   const [activePreset, setActivePreset] = useState("stall");
   const [autoRotate, setAutoRotate] = useState(true);
   const [isFs, setIsFs] = useState(false);
@@ -2689,7 +2691,12 @@ export default function TeaStallScene3D({
     try {
       renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
     } catch {
-      return undefined;
+      try {
+        renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: "default" });
+      } catch {
+        setWebglSupported(false);
+        return undefined;
+      }
     }
     const usePost = false; // direct WebGL rendering for smooth 60fps on all PCs & mobile devices
     const dpr = Math.min(window.devicePixelRatio || 1, coarse ? 1.25 : 1.5);
@@ -2989,9 +2996,39 @@ export default function TeaStallScene3D({
       {webglSupported ? (
         <div ref={mountRef} className="w-full h-full cursor-grab active:cursor-grabbing" />
       ) : (
-        <div className="w-full h-full flex flex-col items-center justify-center text-amber-200 gap-3 p-6 text-center">
-          <Coffee className="w-12 h-12 text-amber-400" />
-          <p className="text-sm font-semibold">WebGL is unavailable in this browser. Use the Entry View to manage your tea tally.</p>
+        <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-b from-stone-900 via-amber-950/70 to-stone-950 text-amber-100 p-6 overflow-y-auto">
+          <div className="w-full max-w-md rounded-3xl bg-stone-950/85 border-2 border-amber-500/40 shadow-2xl p-6 text-center space-y-4">
+            <div className="inline-flex items-center justify-center w-14 h-14 rounded-2xl bg-amber-500/20 border border-amber-400/40 text-amber-300">
+              <Coffee className="w-8 h-8" />
+            </div>
+            <div>
+              <div className="text-lg font-black text-amber-200">{vendorName}</div>
+              <div className="text-xs text-amber-300/80">{officeName} • {monthLabel}</div>
+            </div>
+            <div className="grid grid-cols-2 gap-2.5 text-left bg-stone-900/80 p-3.5 rounded-2xl border border-amber-700/30 text-xs">
+              <div>
+                <div className="text-stone-400">{lang === "en" ? "Morning Total" : "સવાર કુલ"}</div>
+                <div className="text-base font-black text-orange-300">{morningTotal} {lang === "en" ? "Cups" : "કપ"}</div>
+              </div>
+              <div>
+                <div className="text-stone-400">{lang === "en" ? "Afternoon Total" : "બપોર કુલ"}</div>
+                <div className="text-base font-black text-sky-300">{afternoonTotal} {lang === "en" ? "Cups" : "કપ"}</div>
+              </div>
+              <div>
+                <div className="text-stone-400">{lang === "en" ? "Month Total" : "માસિક કુલ"}</div>
+                <div className="text-base font-black text-amber-300">{grandTotalCups} {lang === "en" ? "Cups" : "કપ"}</div>
+              </div>
+              <div>
+                <div className="text-stone-400">{lang === "en" ? "Total Bill" : "કુલ બિલ"} (₹{ratePerCup}/cup)</div>
+                <div className="text-base font-black text-emerald-400">₹{grandTotalAmount.toLocaleString("en-IN")}</div>
+              </div>
+            </div>
+            <p className="text-[11px] text-stone-400">
+              {lang === "en"
+                ? "3D view is paused (enable Hardware Acceleration in Chrome for 3D)."
+                : "આ બ્રાઉઝરમાં 3D બંધ છે (Chrome માં Hardware Acceleration ચાલુ કરો)."}
+            </p>
+          </div>
         </div>
       )}
 
