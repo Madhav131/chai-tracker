@@ -1,4 +1,7 @@
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState, useEffect, useMemo, lazy, Suspense } from "react";
+import TiltCard3D from "./components/TiltCard3D";
+
+const ChaiStallExperience = lazy(() => import("./components/ChaiStallExperience"));
 import {
   Coffee,
   Sun,
@@ -25,7 +28,8 @@ import {
   Cloud,
   CloudOff,
   Lock,
-  Unlock
+  Unlock,
+  Store
 } from "lucide-react";
 import { db, isFirebaseConfigured } from "./firebase";
 import { doc, onSnapshot, setDoc, deleteDoc } from "firebase/firestore";
@@ -48,7 +52,7 @@ export default function App() {
   const today = new Date();
   const [currentYear, setCurrentYear] = useState(today.getFullYear());
   const [currentMonth, setCurrentMonth] = useState(today.getMonth()); // 0-11
-  const [activeView, setActiveView] = useState("notebook"); // "notebook" | "table"
+  const [activeView, setActiveView] = useState("stall3d"); // "stall3d" | "notebook" | "table"
   const [lang, setLang] = useState("en"); // "en" | "gu"
 
   // Check if viewed month is the current active month
@@ -383,9 +387,9 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-slate-100 text-slate-800 pb-16 font-sans">
+    <div className="min-h-screen bg-gradient-to-br from-amber-50/80 via-stone-100 to-orange-50/60 text-slate-800 pb-16 font-sans">
       {/* Top Header Navigation */}
-      <header className="bg-gradient-to-r from-amber-800 via-amber-900 to-stone-900 text-white shadow-xl sticky top-0 z-30 no-print border-b border-amber-950">
+      <header className="bg-gradient-to-r from-stone-950 via-amber-950 to-stone-900 text-white shadow-[0_12px_32px_rgba(28,25,23,0.35)] sticky top-0 z-30 no-print border-b border-amber-700/40 backdrop-blur-md">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 py-3.5 flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center space-x-3">
             <div className="p-2.5 bg-amber-600/50 rounded-2xl shadow-inner border border-amber-400/30 flex items-center justify-center">
@@ -431,6 +435,14 @@ export default function App() {
                 </>
               )}
             </div>
+
+            <button
+              onClick={() => setLang((prev) => (prev === "en" ? "gu" : "en"))}
+              className="flex items-center gap-1 px-2.5 py-1.5 bg-amber-900/70 hover:bg-amber-800 text-amber-100 text-xs font-bold rounded-xl border border-amber-600/50 transition-all shadow-sm"
+              title="Switch Language (English / ગુજરાતી)"
+            >
+              <span>{lang === "en" ? "ગુજરાતી" : "EN"}</span>
+            </button>
 
             <button
               onClick={() => setShowSettings(!showSettings)}
@@ -523,8 +535,19 @@ export default function App() {
               )}
             </div>
 
-            {/* View Mode Toggle */}
-            <div className="flex items-center bg-stone-900 p-1 rounded-xl border border-stone-800">
+            {/* View Mode Toggle: 3D Showcase vs Entry Views */}
+            <div className="flex items-center bg-stone-900 p-1 rounded-xl border border-stone-800 flex-wrap gap-1">
+              <button
+                onClick={() => setActiveView("stall3d")}
+                className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-bold transition-all ${
+                  activeView === "stall3d"
+                    ? "bg-gradient-to-r from-amber-500 to-orange-500 text-stone-950 shadow-md"
+                    : "text-stone-300 hover:text-white"
+                }`}
+              >
+                <Store className="w-3.5 h-3.5" />
+                <span>{lang === "en" ? "3D Tea Stall (Showcase)" : "3D ચા સ્ટોલ (શોકેસ)"}</span>
+              </button>
               <button
                 onClick={() => setActiveView("notebook")}
                 className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-bold transition-all ${
@@ -534,7 +557,7 @@ export default function App() {
                 }`}
               >
                 <BookOpen className="w-3.5 h-3.5" />
-                <span>{lang === "en" ? "Diary Ledger (1-31)" : "ચોપડો (1-31)"}</span>
+                <span>{lang === "en" ? "Entry: Diary (1-31)" : "એન્ટ્રી: ચોપડો (1-31)"}</span>
               </button>
               <button
                 onClick={() => setActiveView("table")}
@@ -545,7 +568,7 @@ export default function App() {
                 }`}
               >
                 <TableIcon className="w-3.5 h-3.5" />
-                <span>{lang === "en" ? "Full Table List" : "સંપૂર્ણ ટેબલ"}</span>
+                <span>{lang === "en" ? "Entry: Full Table" : "એન્ટ્રી: સંપૂર્ણ ટેબલ"}</span>
               </button>
             </div>
           </div>
@@ -686,79 +709,119 @@ export default function App() {
           </div>
         </div>
 
+        {/* VIEW 0: 3D CITY TEA STALL EXPERIENCE */}
+        {activeView === "stall3d" ? (
+          <div className="mb-6 no-print">
+            <Suspense
+              fallback={
+                <div className="h-[74vh] min-h-[480px] rounded-3xl bg-stone-950 border border-amber-700/40 flex items-center justify-center text-amber-200 text-sm font-semibold animate-pulse">
+                  ☕ Loading 3D City Tea Stall...
+                </div>
+              }
+            >
+              <ChaiStallExperience
+                vendorName={vendorName}
+                officeName={officeName}
+                monthLabel={`${lang === "en" ? MONTHS_EN[currentMonth] : MONTHS_GU[currentMonth]} ${currentYear}`}
+                todayMorning={monthData[currentTodayDate]?.morning || 0}
+                todayAfternoon={monthData[currentTodayDate]?.afternoon || 0}
+                morningTotal={totals.morningTotal}
+                afternoonTotal={totals.afternoonTotal}
+                grandTotalCups={totals.grandTotalCups}
+                grandTotalAmount={totals.grandTotalAmount}
+                ratePerCup={ratePerCup}
+                monthCups={totals.grandTotalCups}
+                lang={lang}
+                canEdit={isCurrentMonthThisMonth && isMonthUnlocked}
+                onQuickAddMorning={() => incrementDay(currentTodayDate, "morning", 1)}
+                onQuickAddAfternoon={() => incrementDay(currentTodayDate, "afternoon", 1)}
+                onSwitchToEntry={() => setActiveView("notebook")}
+              />
+            </Suspense>
+          </div>
+        ) : (
+          <>
         {/* Summary KPI Cards */}
         <div className="grid grid-cols-2 md:grid-cols-4 gap-3 sm:gap-4 mb-6">
           {/* Morning Total Card */}
-          <div className="bg-white border border-orange-200 p-4 rounded-2xl shadow-sm flex items-center justify-between">
-            <div>
-              <span className="text-xs font-bold uppercase tracking-wider text-orange-700 flex items-center gap-1">
-                <Sun className="w-3.5 h-3.5 text-orange-600" />
-                <span>{lang === "en" ? "Morning Tea" : "સવારની કુલ ચા"}</span>
-              </span>
-              <div className="text-2xl sm:text-3xl font-black text-orange-950 mt-1">
-                {totals.morningTotal} <span className="text-sm font-semibold text-orange-700">{lang === "en" ? "Cups" : "કપ"}</span>
+          <TiltCard3D>
+            <div className="h-full bg-white/95 backdrop-blur-sm border border-orange-200/90 p-4 rounded-2xl shadow-[0_10px_28px_-10px_rgba(234,88,12,0.22)] flex items-center justify-between">
+              <div>
+                <span className="text-xs font-bold uppercase tracking-wider text-orange-700 flex items-center gap-1">
+                  <Sun className="w-3.5 h-3.5 text-orange-600" />
+                  <span>{lang === "en" ? "Morning Tea" : "સવારની કુલ ચા"}</span>
+                </span>
+                <div className="text-2xl sm:text-3xl font-black text-orange-950 mt-1">
+                  {totals.morningTotal} <span className="text-sm font-semibold text-orange-700">{lang === "en" ? "Cups" : "કપ"}</span>
+                </div>
+                <span className="text-[11px] text-orange-600/90 font-medium">Savar Total</span>
               </div>
-              <span className="text-[11px] text-orange-600/90 font-medium">Savar Total</span>
+              <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-orange-100 to-amber-100 flex items-center justify-center text-orange-700 font-bold text-xl border border-orange-200 shadow-inner">
+                🌅
+              </div>
             </div>
-            <div className="w-12 h-12 rounded-2xl bg-orange-100 flex items-center justify-center text-orange-700 font-bold text-xl border border-orange-200">
-              🌅
-            </div>
-          </div>
+          </TiltCard3D>
 
           {/* Afternoon Total Card */}
-          <div className="bg-white border border-sky-200 p-4 rounded-2xl shadow-sm flex items-center justify-between">
-            <div>
-              <span className="text-xs font-bold uppercase tracking-wider text-sky-700 flex items-center gap-1">
-                <Sunset className="w-3.5 h-3.5 text-sky-600" />
-                <span>{lang === "en" ? "Afternoon Tea" : "બપોરની કુલ ચા"}</span>
-              </span>
-              <div className="text-2xl sm:text-3xl font-black text-sky-950 mt-1">
-                {totals.afternoonTotal} <span className="text-sm font-semibold text-sky-700">{lang === "en" ? "Cups" : "કપ"}</span>
+          <TiltCard3D>
+            <div className="h-full bg-white/95 backdrop-blur-sm border border-sky-200/90 p-4 rounded-2xl shadow-[0_10px_28px_-10px_rgba(2,132,199,0.2)] flex items-center justify-between">
+              <div>
+                <span className="text-xs font-bold uppercase tracking-wider text-sky-700 flex items-center gap-1">
+                  <Sunset className="w-3.5 h-3.5 text-sky-600" />
+                  <span>{lang === "en" ? "Afternoon Tea" : "બપોરની કુલ ચા"}</span>
+                </span>
+                <div className="text-2xl sm:text-3xl font-black text-sky-950 mt-1">
+                  {totals.afternoonTotal} <span className="text-sm font-semibold text-sky-700">{lang === "en" ? "Cups" : "કપ"}</span>
+                </div>
+                <span className="text-[11px] text-sky-600/90 font-medium">Bopar Total</span>
               </div>
-              <span className="text-[11px] text-sky-600/90 font-medium">Bopar Total</span>
+              <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-sky-100 to-cyan-100 flex items-center justify-center text-sky-700 font-bold text-xl border border-sky-200 shadow-inner">
+                ☀️
+              </div>
             </div>
-            <div className="w-12 h-12 rounded-2xl bg-sky-100 flex items-center justify-center text-sky-700 font-bold text-xl border border-sky-200">
-              ☀️
-            </div>
-          </div>
+          </TiltCard3D>
 
           {/* Grand Total Cups */}
-          <div className="bg-white border border-amber-300 p-4 rounded-2xl shadow-sm flex items-center justify-between">
-            <div>
-              <span className="text-xs font-bold uppercase tracking-wider text-amber-800 flex items-center gap-1">
-                <Coffee className="w-3.5 h-3.5 text-amber-700" />
-                <span>{lang === "en" ? "Total Month Cups" : "મહિનાના કુલ કપ"}</span>
-              </span>
-              <div className="text-2xl sm:text-3xl font-black text-amber-950 mt-1">
-                {totals.grandTotalCups} <span className="text-sm font-semibold text-amber-700">{lang === "en" ? "Cups" : "કપ"}</span>
+          <TiltCard3D>
+            <div className="h-full bg-white/95 backdrop-blur-sm border border-amber-300/90 p-4 rounded-2xl shadow-[0_10px_28px_-10px_rgba(180,83,9,0.22)] flex items-center justify-between">
+              <div>
+                <span className="text-xs font-bold uppercase tracking-wider text-amber-800 flex items-center gap-1">
+                  <Coffee className="w-3.5 h-3.5 text-amber-700" />
+                  <span>{lang === "en" ? "Total Month Cups" : "મહિનાના કુલ કપ"}</span>
+                </span>
+                <div className="text-2xl sm:text-3xl font-black text-amber-950 mt-1">
+                  {totals.grandTotalCups} <span className="text-sm font-semibold text-amber-700">{lang === "en" ? "Cups" : "કપ"}</span>
+                </div>
+                <span className="text-[11px] text-amber-700 font-medium">
+                  {totals.activeDaysCount} active days • avg {totals.avgCupsPerDay}/day
+                </span>
               </div>
-              <span className="text-[11px] text-amber-700 font-medium">
-                {totals.activeDaysCount} active days • avg {totals.avgCupsPerDay}/day
-              </span>
+              <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-amber-100 to-yellow-100 flex items-center justify-center text-amber-800 font-bold text-xl border border-amber-300 shadow-inner">
+                ☕
+              </div>
             </div>
-            <div className="w-12 h-12 rounded-2xl bg-amber-100 flex items-center justify-center text-amber-800 font-bold text-xl border border-amber-300">
-              ☕
-            </div>
-          </div>
+          </TiltCard3D>
 
           {/* Total Bill Amount */}
-          <div className="bg-gradient-to-br from-emerald-600 via-emerald-700 to-emerald-800 text-white p-4 rounded-2xl shadow-md flex items-center justify-between">
-            <div>
-              <span className="text-xs font-bold uppercase tracking-wider text-emerald-200 flex items-center gap-1">
-                <DollarSign className="w-3.5 h-3.5 text-emerald-300" />
-                <span>{lang === "en" ? "Total Bill Amount" : "કુલ ચૂકવવાપાત્ર રકમ"}</span>
-              </span>
-              <div className="text-2xl sm:text-3xl font-black text-white mt-1">
-                ₹{totals.grandTotalAmount.toLocaleString("en-IN")}
+          <TiltCard3D>
+            <div className="h-full bg-gradient-to-br from-emerald-600 via-emerald-700 to-emerald-800 text-white p-4 rounded-2xl shadow-[0_14px_30px_-8px_rgba(5,150,105,0.45)] border border-emerald-500/40 flex items-center justify-between">
+              <div>
+                <span className="text-xs font-bold uppercase tracking-wider text-emerald-200 flex items-center gap-1">
+                  <DollarSign className="w-3.5 h-3.5 text-emerald-300" />
+                  <span>{lang === "en" ? "Total Bill Amount" : "કુલ ચૂકવવાપાત્ર રકમ"}</span>
+                </span>
+                <div className="text-2xl sm:text-3xl font-black text-white mt-1">
+                  ₹{totals.grandTotalAmount.toLocaleString("en-IN")}
+                </div>
+                <span className="text-[11px] text-emerald-200 font-medium">
+                  {totals.grandTotalCups} Cups × ₹{ratePerCup} Rate
+                </span>
               </div>
-              <span className="text-[11px] text-emerald-200 font-medium">
-                {totals.grandTotalCups} Cups × ₹{ratePerCup} Rate
-              </span>
+              <div className="w-12 h-12 rounded-2xl bg-emerald-500/40 flex items-center justify-center text-emerald-100 font-black text-2xl border border-emerald-400/40 shadow-inner">
+                ₹
+              </div>
             </div>
-            <div className="w-12 h-12 rounded-2xl bg-emerald-500/40 flex items-center justify-center text-emerald-100 font-black text-2xl border border-emerald-400/40">
-              ₹
-            </div>
-          </div>
+          </TiltCard3D>
         </div>
 
         {/* Quick Today Logger Card */}
@@ -916,7 +979,7 @@ export default function App() {
 
         {/* VIEW 1: NOTEBOOK CHOPDO VIEW (1-16 and 17-31 two-column tally sheet matching diary photo) */}
         {activeView === "notebook" && (
-          <div className="bg-white rounded-2xl shadow-lg border border-slate-300 overflow-hidden">
+          <div className="bg-white/95 backdrop-blur-sm rounded-3xl shadow-[0_18px_45px_-15px_rgba(120,53,15,0.2)] border border-amber-200/80 overflow-hidden">
             {/* Diary Notebook Title Banner */}
             <div className="bg-gradient-to-r from-amber-800 to-amber-900 text-white px-5 py-3.5 flex flex-wrap items-center justify-between border-b border-amber-950">
               <div className="flex items-center gap-2">
@@ -1307,7 +1370,7 @@ export default function App() {
 
         {/* VIEW 2: FULL TABLE DETAILED VIEW */}
         {activeView === "table" && (
-          <div className="bg-white rounded-2xl shadow-lg border border-slate-300 overflow-hidden">
+          <div className="bg-white/95 backdrop-blur-sm rounded-3xl shadow-[0_18px_45px_-15px_rgba(120,53,15,0.2)] border border-amber-200/80 overflow-hidden">
             <div className="p-4 bg-amber-900 text-white flex justify-between items-center">
               <h3 className="font-bold flex items-center gap-2">
                 <TableIcon className="w-5 h-5 text-amber-300" />
@@ -1488,6 +1551,8 @@ export default function App() {
               </table>
             </div>
           </div>
+        )}
+          </>
         )}
 
         {/* Printable Signature & Stamp area */}
