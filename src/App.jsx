@@ -734,7 +734,9 @@ export default function App() {
                 lang={lang}
                 canEdit={isCurrentMonthThisMonth && isMonthUnlocked}
                 onQuickAddMorning={() => incrementDay(currentTodayDate, "morning", 1)}
+                onQuickSubMorning={() => incrementDay(currentTodayDate, "morning", -1)}
                 onQuickAddAfternoon={() => incrementDay(currentTodayDate, "afternoon", 1)}
+                onQuickSubAfternoon={() => incrementDay(currentTodayDate, "afternoon", -1)}
                 onSwitchToEntry={() => setActiveView("notebook")}
               />
             </Suspense>

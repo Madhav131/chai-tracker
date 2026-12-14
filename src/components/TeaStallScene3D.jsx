@@ -9,13 +9,13 @@ import { Camera, Coffee, Edit3, Eye, Maximize2, Minimize2, Pause, Play, RotateCc
 
 /* Look & feel knobs: tweak these if the scene feels too bright / too glowy on your screen */
 const LOOK = {
-  exposure: 1.05,
-  envIntensity: 0.7,
-  hemi: 0.45,
-  windowGlow: 2.0,
-  bloomStrength: 0.32,
-  bloomRadius: 0.55,
-  bloomThreshold: 0.95,
+  exposure: 0.82,
+  envIntensity: 0.42,
+  hemi: 0.32,
+  windowGlow: 1.25,
+  bloomStrength: 0.16,
+  bloomRadius: 0.45,
+  bloomThreshold: 1.0,
   fogDensity: 0.0048
 };
 
@@ -300,7 +300,7 @@ function windowTextures(wallHex, rng, aniso = 1) {
   const wb = wallHex & 255;
   const CELL = 64;
   const N = 4;
-  const S = 2; // drawn at 2x resolution for crisp windows up close
+  const S = 1; // fast load & low VRAM across all devices
   const cells = [];
   for (let i = 0; i < N * N; i++) {
     const roll = rng();
@@ -480,7 +480,7 @@ function windowTextures(wallHex, rng, aniso = 1) {
 function glassTowerTextures(tintHex, rng, aniso = 1) {
   const tint = [(tintHex >> 16) & 255, (tintHex >> 8) & 255, tintHex & 255];
   const N = 8;
-  const S = 2;
+  const S = 1;
   const lit = [];
   for (let i = 0; i < N * N; i++) lit.push(rng() < 0.4);
   const scaled = (fn) => (ctx, w, h) => {
@@ -1309,7 +1309,7 @@ export function buildStallWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile
   const sun = new THREE.DirectionalLight(0xffa860, 2.6);
   sun.position.set(-10, 5.5, -12);
   sun.castShadow = true;
-  sun.shadow.mapSize.set(mobile ? 1024 : 4096, mobile ? 1024 : 4096);
+  sun.shadow.mapSize.set(mobile ? 512 : 1024, mobile ? 512 : 1024);
   sun.shadow.camera.left = -9;
   sun.shadow.camera.right = 9;
   sun.shadow.camera.top = 9;
@@ -1328,25 +1328,25 @@ export function buildStallWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile
   coolRim.position.set(10, 4, -3);
   scene.add(coolRim);
 
-  const bulbLight = new THREE.PointLight(0xffb45e, 14, 8, 2);
+  const bulbLight = new THREE.PointLight(0xffb45e, 8.5, 7.5, 2);
   bulbLight.position.set(0, 2.6, 0.8);
   scene.add(bulbLight);
 
-  const innerLight = new THREE.PointLight(0xffa94d, 5, 5, 2);
+  const innerLight = new THREE.PointLight(0xffa94d, 3.2, 4.5, 2);
   innerLight.position.set(0, 2.3, -0.4);
   scene.add(innerLight);
 
-  const flameLight = new THREE.PointLight(0x7cc0ff, 1.4, 2.6, 2);
+  const flameLight = new THREE.PointLight(0x7cc0ff, 1.0, 2.4, 2);
   flameLight.position.set(-0.8, 1.35, 0.62);
   scene.add(flameLight);
 
-  const patiyuLight = new THREE.PointLight(0xfff0a0, 6, 5, 2);
+  const patiyuLight = new THREE.PointLight(0xfff0a0, 3.5, 4.5, 2);
   patiyuLight.position.set(2.35, 2.7, 1.4);
   scene.add(patiyuLight);
 
   updaters.push((t) => {
-    bulbLight.intensity = 14 + Math.sin(t * 9) * 0.25 + Math.sin(t * 23) * 0.15;
-    flameLight.intensity = 1.4 + Math.sin(t * 14) * 0.25;
+    bulbLight.intensity = 8.5 + Math.sin(t * 9) * 0.2 + Math.sin(t * 23) * 0.12;
+    flameLight.intensity = 1.0 + Math.sin(t * 14) * 0.18;
   });
 
   /* ---------------- Ground: plaza, ring road, sidewalk ---------------- */
@@ -1659,12 +1659,8 @@ export function buildStallWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile
     scene.add(enableShadows(g, true, false));
     trees.push({ canopy, phase: rng() * 6 });
   };
-  makeTree(-5.6, -3.2, 1.15);
-  makeTree(6.2, -3.8, 1.0);
-  for (let k = 0; k < 6; k++) {
-    const a = (k * Math.PI) / 3 + 0.9;
-    makeTree(Math.cos(a) * 10.6, Math.sin(a) * 10.6, 0.9 + rng() * 0.3);
-  }
+  makeTree(-6.2, -4.4, 0.85);
+  makeTree(6.8, -4.8, 0.8);
   updaters.push((t) => {
     trees.forEach((tr) => {
       tr.canopy.rotation.z = Math.sin(t * 0.7 + tr.phase) * 0.012;
@@ -1672,49 +1668,7 @@ export function buildStallWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile
     });
   });
 
-  /* bunting & garlands */
-  const buntingTri = new THREE.ShapeGeometry(
-    (() => {
-      const s = new THREE.Shape();
-      s.moveTo(-0.14, 0);
-      s.lineTo(0.14, 0);
-      s.lineTo(0, -0.36);
-      s.closePath();
-      return s;
-    })()
-  );
-  const buntingMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9, side: THREE.DoubleSide });
-  const flagColors = [0xef4444, 0xfacc15, 0x22c55e, 0x3b82f6, 0xec4899, 0xf97316];
-  const stringMat = new THREE.LineBasicMaterial({ color: 0x2b2b2b });
-  const addBunting = (p0, p1, count, sag) => {
-    const a = new THREE.Vector3(...p0);
-    const b = new THREE.Vector3(...p1);
-    const yaw = Math.atan2(-(b.z - a.z), b.x - a.x);
-    const inst = new THREE.InstancedMesh(buntingTri, buntingMat, count);
-    const col = new THREE.Color();
-    for (let i = 0; i < count; i++) {
-      const t = (i + 0.5) / count;
-      const p = a.clone().lerp(b, t);
-      p.y -= sag * 4 * t * (1 - t);
-      tmp.position.copy(p);
-      tmp.rotation.set(0, yaw, 0);
-      tmp.updateMatrix();
-      inst.setMatrixAt(i, tmp.matrix);
-      inst.setColorAt(i, col.setHex(flagColors[i % flagColors.length]));
-    }
-    scene.add(inst);
-    const pts = [];
-    for (let i = 0; i <= 24; i++) {
-      const t = i / 24;
-      const p = a.clone().lerp(b, t);
-      p.y -= sag * 4 * t * (1 - t);
-      pts.push(p);
-    }
-    scene.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), stringMat));
-  };
-  addBunting([-6.2, 4.3, 2.6], [6.4, 4.3, 2.2], 44, 0.9);
-  addBunting([-1.95, 3.02, 1.0], [-6.2, 4.3, 2.6], 20, 0.45);
-  addBunting([1.95, 3.02, 1.0], [6.4, 4.3, 2.2], 20, 0.45);
+  /* bunting removed */
 
   /* ---------------- Sidewalk life: lamps, trees, parked bikes, poles & wires, dust ---------------- */
   {
@@ -1722,9 +1676,9 @@ export function buildStallWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile
       const a = (k / 20) * Math.PI * 2 + 0.08;
       makeLamp(Math.cos(a) * 21.4, Math.sin(a) * 21.4, Math.PI - a, false);
     }
-    for (let k = 0; k < 16; k++) {
-      const a = (k / 16) * Math.PI * 2 + 0.2 + rng() * 0.1;
-      makeTree(Math.cos(a) * 25.6, Math.sin(a) * 25.6, 1.05 + rng() * 0.45);
+    for (let k = 0; k < 5; k++) {
+      const a = (k / 5) * Math.PI * 2 + 0.35 + rng() * 0.2;
+      makeTree(Math.cos(a) * 25.8, Math.sin(a) * 25.8, 0.75 + rng() * 0.22);
     }
 
     // parked motorbikes (very Indian street)
@@ -2737,8 +2691,8 @@ export default function TeaStallScene3D({
     } catch {
       return undefined;
     }
-    const usePost = !coarse;
-    const dpr = Math.min(window.devicePixelRatio || 1, coarse ? 1.5 : usePost ? 1.75 : 2);
+    const usePost = false; // direct WebGL rendering for smooth 60fps on all PCs & mobile devices
+    const dpr = Math.min(window.devicePixelRatio || 1, coarse ? 1.25 : 1.5);
     renderer.setPixelRatio(dpr);
     renderer.setSize(width, height);
     renderer.shadowMap.enabled = true;
@@ -2748,7 +2702,7 @@ export default function TeaStallScene3D({
     container.appendChild(renderer.domElement);
     renderer.domElement.style.touchAction = "none";
 
-    const aniso = Math.min(8, renderer.capabilities.getMaxAnisotropy?.() || 1);
+    const aniso = Math.min(4, renderer.capabilities.getMaxAnisotropy?.() || 1);
 
     // data-driven textures (same logic as before)
     const P = latestRef.current;
@@ -3095,7 +3049,7 @@ export default function TeaStallScene3D({
       {/* Gesture hint */}
       {webglSupported && (
         <div
-          className={`pointer-events-none absolute left-1/2 -translate-x-1/2 bottom-20 max-w-[92%] px-3.5 py-2 rounded-2xl bg-stone-950/75 backdrop-blur-md border border-amber-500/25 text-[11px] sm:text-xs font-semibold text-amber-100/90 text-center shadow-lg transition-opacity duration-700 ${
+          className={`pointer-events-none absolute left-1/2 -translate-x-1/2 bottom-36 sm:bottom-32 max-w-[92%] px-3.5 py-2 rounded-2xl bg-stone-950/75 backdrop-blur-md border border-amber-500/25 text-[11px] sm:text-xs font-semibold text-amber-100/90 text-center shadow-lg transition-opacity duration-700 ${
             hintVisible ? "opacity-100" : "opacity-0"
           }`}
         >
