@@ -2526,7 +2526,7 @@ export function buildStallWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile
 const PRESET_BUTTONS = [
   { id: "stall", en: "Full Stall", gu: "આખો સ્ટોલ" },
   { id: "vendor", en: "Vendor & Kettle", gu: "ચા વાળા & કિટલી" },
-  { id: "patiyu", en: "Tally Board (Patiyu)", gu: "હિસાબ પાટિયું" },
+  { id: "patiyu", en: "Tally Board", gu: "હિસાબ બોર્ડ" },
   { id: "office", en: "Office Boys", gu: "ઓફિસ બોય" },
   { id: "aerial", en: "Aerial", gu: "ઉપરથી" },
   { id: "city", en: "City View", gu: "શહેર" }
