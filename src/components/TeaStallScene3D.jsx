@@ -70,6 +70,56 @@ function canvasTex(w, h, draw, opts = {}) {
   return tex;
 }
 
+/** Converts any color/height CanvasTexture into a linear-space OpenGL Normal Map for realistic PBR lighting */
+function normalFromTexture(sourceTex, strength = 2.2) {
+  const img = sourceTex.image;
+  const w = img.width;
+  const h = img.height;
+  const srcCtx = img.getContext("2d");
+  const src = srcCtx.getImageData(0, 0, w, h).data;
+
+  const outCanvas = document.createElement("canvas");
+  outCanvas.width = w;
+  outCanvas.height = h;
+  const outCtx = outCanvas.getContext("2d");
+  const out = outCtx.createImageData(w, h);
+  const dst = out.data;
+
+  const lum = (x, y) => {
+    const cx = ((x % w) + w) % w;
+    const cy = ((y % h) + h) % h;
+    const idx = (cy * w + cx) * 4;
+    return (src[idx] * 0.299 + src[idx + 1] * 0.587 + src[idx + 2] * 0.114) / 255;
+  };
+
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const dx = (lum(x + 1, y) - lum(x - 1, y)) * strength;
+      const dy = (lum(x, y + 1) - lum(x, y - 1)) * strength;
+      let nx = -dx;
+      let ny = -dy;
+      let nz = 1.0;
+      const inv = 1 / Math.hypot(nx, ny, nz);
+      nx *= inv;
+      ny *= inv;
+      nz *= inv;
+      const idx = (y * w + x) * 4;
+      dst[idx] = ((nx * 0.5 + 0.5) * 255) | 0;
+      dst[idx + 1] = ((ny * 0.5 + 0.5) * 255) | 0;
+      dst[idx + 2] = ((nz * 0.5 + 0.5) * 255) | 0;
+      dst[idx + 3] = 255;
+    }
+  }
+  outCtx.putImageData(out, 0, 0);
+  const nTex = new THREE.CanvasTexture(outCanvas);
+  nTex.colorSpace = THREE.NoColorSpace;
+  nTex.wrapS = sourceTex.wrapS;
+  nTex.wrapT = sourceTex.wrapT;
+  nTex.repeat.copy(sourceTex.repeat);
+  nTex.anisotropy = sourceTex.anisotropy;
+  return nTex;
+}
+
 /** place a cylinder between two points (for frames, spokes, etc.) */
 function strut(a, b, r, mat, seg = 8) {
   const va = new THREE.Vector3(...a);
@@ -1312,10 +1362,10 @@ export function buildStallWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile
   sun.position.set(-10, 5.5, -12);
   sun.castShadow = true;
   sun.shadow.mapSize.set(mobile ? 512 : 1024, mobile ? 512 : 1024);
-  sun.shadow.camera.left = -9;
-  sun.shadow.camera.right = 9;
-  sun.shadow.camera.top = 9;
-  sun.shadow.camera.bottom = -9;
+  sun.shadow.camera.left = -7.5;
+  sun.shadow.camera.right = 7.5;
+  sun.shadow.camera.top = 7.5;
+  sun.shadow.camera.bottom = -7.5;
   sun.shadow.camera.near = 0.5;
   sun.shadow.camera.far = 45;
   sun.shadow.bias = -0.0004;
@@ -1353,13 +1403,20 @@ export function buildStallWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile
 
   /* ---------------- Ground: plaza, ring road, sidewalk ---------------- */
   const paver = paverTexture(rng, aniso);
-  const plazaMats = [std(0x8a8178, 0.95), std(0xffffff, 0.9, { map: paver, bumpMap: paver, bumpScale: 0.6 }), std(0x555555, 1)];
+  const paverNormal = normalFromTexture(paver, 2.4);
+  const plazaMats = [
+    std(0x8a8178, 0.95),
+    std(0xffffff, 0.88, { map: paver, normalMap: paverNormal, normalScale: new THREE.Vector2(0.85, 0.85) }),
+    std(0x555555, 1)
+  ];
   const plaza = new THREE.Mesh(new THREE.CylinderGeometry(12.5, 12.5, 0.4, 96), plazaMats);
   plaza.position.y = -0.2;
   plaza.receiveShadow = true;
   scene.add(plaza);
 
-  const roadMat = std(0xffffff, 0.95, { map: asphaltTexture(rng, aniso) });
+  const asphaltTex = asphaltTexture(rng, aniso);
+  const asphaltNormal = normalFromTexture(asphaltTex, 1.8);
+  const roadMat = std(0xffffff, 0.92, { map: asphaltTex, normalMap: asphaltNormal, normalScale: new THREE.Vector2(0.6, 0.6) });
   const road = new THREE.Mesh(new THREE.RingGeometry(12.5, 19.5, 128, 1), roadMat);
   road.rotation.x = -Math.PI / 2;
   road.position.y = -0.14;
@@ -1812,16 +1869,19 @@ export function buildStallWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile
 
   const woodTex = woodTexture(rng, [122, 74, 40], aniso);
   woodTex.repeat.set(2, 1);
-  const woodMat = std(0xffffff, 0.8, { map: woodTex });
-  const darkWood = std(0x3a1f10, 0.85);
-  const steel = std(0xdfe4ea, 0.28, { metalness: 0.9 });
-  const darkSteel = std(0x9aa1a8, 0.4, { metalness: 0.85 });
+  const woodNormal = normalFromTexture(woodTex, 2.0);
+  const woodMat = std(0xffffff, 0.78, { map: woodTex, normalMap: woodNormal, normalScale: new THREE.Vector2(0.75, 0.75) });
+  const darkWood = std(0x3a1f10, 0.82);
+  const steel = std(0xdfe4ea, 0.22, { metalness: 0.92, envMapIntensity: 0.85 });
+  const darkSteel = std(0x9aa1a8, 0.36, { metalness: 0.85, envMapIntensity: 0.7 });
   const glassMat = new THREE.MeshPhysicalMaterial({
     color: 0xffffff,
     transparent: true,
-    opacity: 0.28,
+    opacity: 0.3,
     roughness: 0.04,
     metalness: 0,
+    clearcoat: 0.95,
+    clearcoatRoughness: 0.05,
     side: THREE.DoubleSide,
     depthWrite: false
   });
@@ -1848,7 +1908,11 @@ export function buildStallWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile
 
   // corrugated roof
   const roofTex = corrugatedTexture(rng, aniso);
-  const roof = new THREE.Mesh(new THREE.BoxGeometry(4.1, 0.06, 2.2), std(0xffffff, 0.6, { map: roofTex, metalness: 0.35 }));
+  const roofNormal = normalFromTexture(roofTex, 2.6);
+  const roof = new THREE.Mesh(
+    new THREE.BoxGeometry(4.1, 0.06, 2.2),
+    std(0xffffff, 0.52, { map: roofTex, normalMap: roofNormal, normalScale: new THREE.Vector2(0.9, 0.9), metalness: 0.42 })
+  );
   roof.position.set(0, 2.97, 0.05);
   roof.rotation.x = 0.157;
   stall.add(roof);
@@ -2234,6 +2298,26 @@ export function buildStallWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile
     });
   }
 
+  // Ground contact shadow decals under stall, tally board, bench & bicycle for physical grounding
+  const aoTex = glowTexture([
+    [0, "rgba(10, 6, 4, 0.55)"],
+    [0.55, "rgba(10, 6, 4, 0.22)"],
+    [1, "rgba(10, 6, 4, 0)"]
+  ]);
+  const addContactShadow = (x, z, sx, sz) => {
+    const m = new THREE.Mesh(
+      new THREE.PlaneGeometry(sx, sz),
+      new THREE.MeshBasicMaterial({ map: aoTex, transparent: true, depthWrite: false })
+    );
+    m.rotation.x = -Math.PI / 2;
+    m.position.set(x, 0.008, z);
+    scene.add(m);
+  };
+  addContactShadow(0, 0.05, 5.2, 3.2);
+  addContactShadow(2.35, 0.25, 2.1, 1.3);
+  addContactShadow(1.95, 2.3, 1.8, 0.95);
+  addContactShadow(-3.7, 0.9, 1.8, 0.9);
+
   scene.add(enableShadows(stall, true, true));
   enableShadows; // eslint (kept for clarity)
 
@@ -2525,9 +2609,7 @@ export function buildStallWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile
 
 const PRESET_BUTTONS = [
   { id: "stall", en: "Full Stall", gu: "આખો સ્ટોલ" },
-  { id: "vendor", en: "Vendor & Kettle", gu: "ચા વાળા & કિટલી" },
   { id: "patiyu", en: "Tally Board", gu: "હિસાબ બોર્ડ" },
-  { id: "office", en: "Office Boys", gu: "ઓફિસ બોય" },
   { id: "aerial", en: "Aerial", gu: "ઉપરથી" },
   { id: "city", en: "City View", gu: "શહેર" }
 ];
@@ -2707,6 +2789,7 @@ export default function TeaStallScene3D({
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = LOOK.exposure;
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
     container.appendChild(renderer.domElement);
     renderer.domElement.style.touchAction = "none";
 
