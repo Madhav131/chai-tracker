@@ -32,7 +32,9 @@ import {
   Store,
   LogIn,
   LogOut,
-  X
+  X,
+  Phone,
+  UserPlus
 } from "lucide-react";
 import { supabase, isSupabaseConfigured } from "./supabase";
 
@@ -89,6 +91,24 @@ export default function App() {
   const [vendorName, setVendorName] = useState(() => {
     return localStorage.getItem("chai_tracker_vendor") || "Tea Vendor (Chai Stall)";
   });
+
+  const [vendorPhone, setVendorPhone] = useState(() => {
+    return localStorage.getItem("chai_tracker_vendor_phone") || "";
+  });
+
+  const [deliveryContacts, setDeliveryContacts] = useState(() => {
+    try {
+      const saved = localStorage.getItem("chai_tracker_contacts");
+      return saved ? JSON.parse(saved) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  const [showContactsModal, setShowContactsModal] = useState(false);
+  const [newContactName, setNewContactName] = useState("");
+  const [newContactRole, setNewContactRole] = useState("Chai Delivery");
+  const [newContactPhone, setNewContactPhone] = useState("");
 
   // Storage key for the selected month (1-indexed: chai_data_2026_10)
   const storageKey = `chai_data_${monthDocId}`;
@@ -178,6 +198,14 @@ export default function App() {
             setVendorName(data.vendor_name);
             localStorage.setItem("chai_tracker_vendor", data.vendor_name);
           }
+          if (data.vendor_phone !== undefined) {
+            setVendorPhone(data.vendor_phone || "");
+            localStorage.setItem("chai_tracker_vendor_phone", data.vendor_phone || "");
+          }
+          if (Array.isArray(data.delivery_contacts)) {
+            setDeliveryContacts(data.delivery_contacts);
+            localStorage.setItem("chai_tracker_contacts", JSON.stringify(data.delivery_contacts));
+          }
         }
       };
       fetchSettings();
@@ -201,6 +229,14 @@ export default function App() {
             if (data.vendor_name !== undefined) {
               setVendorName(data.vendor_name);
               localStorage.setItem("chai_tracker_vendor", data.vendor_name);
+            }
+            if (data.vendor_phone !== undefined) {
+              setVendorPhone(data.vendor_phone || "");
+              localStorage.setItem("chai_tracker_vendor_phone", data.vendor_phone || "");
+            }
+            if (Array.isArray(data.delivery_contacts)) {
+              setDeliveryContacts(data.delivery_contacts);
+              localStorage.setItem("chai_tracker_contacts", JSON.stringify(data.delivery_contacts));
             }
           }
         )
@@ -417,43 +453,63 @@ export default function App() {
   const updateSettingValue = async (key, val) => {
     if (isSupabaseConfigured && !isAuthenticated) return;
 
+    const nextRate = key === "rate" ? val : ratePerCup;
+    const nextOffice = key === "office" ? val : officeName;
+    const nextVendor = key === "vendor" ? val : vendorName;
+    const nextPhone = key === "vendorPhone" ? val : vendorPhone;
+    const nextContacts = key === "contacts" ? val : deliveryContacts;
+
     if (key === "rate") {
       setRatePerCup(val);
       localStorage.setItem("chai_tracker_rate", val);
-      if (isSupabaseConfigured && supabase) {
-        await supabase.from("app_settings").upsert({
-          id: "app_settings",
-          rate_per_cup: val,
-          office_name: officeName,
-          vendor_name: vendorName,
-          updated_at: new Date().toISOString(),
-        });
-      }
     } else if (key === "office") {
       setOfficeName(val);
       localStorage.setItem("chai_tracker_office", val);
-      if (isSupabaseConfigured && supabase) {
-        await supabase.from("app_settings").upsert({
-          id: "app_settings",
-          rate_per_cup: ratePerCup,
-          office_name: val,
-          vendor_name: vendorName,
-          updated_at: new Date().toISOString(),
-        });
-      }
     } else if (key === "vendor") {
       setVendorName(val);
       localStorage.setItem("chai_tracker_vendor", val);
-      if (isSupabaseConfigured && supabase) {
-        await supabase.from("app_settings").upsert({
-          id: "app_settings",
-          rate_per_cup: ratePerCup,
-          office_name: officeName,
-          vendor_name: val,
-          updated_at: new Date().toISOString(),
-        });
-      }
+    } else if (key === "vendorPhone") {
+      setVendorPhone(val);
+      localStorage.setItem("chai_tracker_vendor_phone", val);
+    } else if (key === "contacts") {
+      setDeliveryContacts(val);
+      localStorage.setItem("chai_tracker_contacts", JSON.stringify(val));
     }
+
+    if (isSupabaseConfigured && supabase) {
+      const { error } = await supabase.from("app_settings").upsert({
+        id: "app_settings",
+        rate_per_cup: nextRate,
+        office_name: nextOffice,
+        vendor_name: nextVendor,
+        vendor_phone: nextPhone,
+        delivery_contacts: nextContacts,
+        updated_at: new Date().toISOString(),
+      });
+      if (error) console.error("Supabase settings save error:", error);
+    }
+  };
+
+  const addDeliveryContact = async (e) => {
+    e.preventDefault();
+    if (!newContactName.trim() || !newContactPhone.trim()) return;
+    const updated = [
+      ...deliveryContacts,
+      {
+        id: `${Date.now()}`,
+        name: newContactName.trim(),
+        role: newContactRole.trim() || "Chai Delivery",
+        phone: newContactPhone.trim(),
+      },
+    ];
+    await updateSettingValue("contacts", updated);
+    setNewContactName("");
+    setNewContactPhone("");
+  };
+
+  const removeDeliveryContact = async (id) => {
+    const updated = deliveryContacts.filter((c) => c.id !== id);
+    await updateSettingValue("contacts", updated);
   };
 
   // Export to CSV
@@ -571,6 +627,15 @@ export default function App() {
               title="Switch Language (English / ગુજરાતી)"
             >
               <span>{lang === "en" ? "ગુજરાતી" : "EN"}</span>
+            </button>
+
+            <button
+              onClick={() => setShowContactsModal(true)}
+              className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-700/90 hover:bg-emerald-600 text-white text-xs font-bold rounded-xl border border-emerald-400/50 transition-all shadow-sm"
+              title={lang === "en" ? "View & Call Chai Numbers" : "ચા ના નંબર જુઓ અને કૉલ કરો"}
+            >
+              <Phone className="w-3.5 h-3.5" />
+              <span>{lang === "en" ? "Call Chai" : "કૉલ નંબર"}</span>
             </button>
 
             <button
@@ -704,6 +769,77 @@ export default function App() {
         </div>
       </header>
 
+      {/* Chai Contacts / Call Modal (Visible to Everyone) */}
+      {showContactsModal && (
+        <div className="fixed inset-0 z-[120] bg-stone-950/75 backdrop-blur-sm flex items-center justify-center p-4 no-print">
+          <div className="w-full max-w-md bg-white rounded-3xl shadow-2xl border border-amber-300 p-6">
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="text-lg font-black text-stone-900 flex items-center gap-2">
+                <Phone className="w-5 h-5 text-emerald-600" />
+                <span>{lang === "en" ? "Chai Contact Numbers" : "ચા વાળા ના નંબર"}</span>
+              </h3>
+              <button
+                onClick={() => setShowContactsModal(false)}
+                className="p-1.5 rounded-xl text-slate-500 hover:bg-slate-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2.5 max-h-[60vh] overflow-y-auto">
+              {/* Main Vendor (e.g. Sombhai) */}
+              <div className="flex items-center justify-between p-3.5 rounded-2xl bg-amber-50 border border-amber-300">
+                <div>
+                  <div className="text-sm font-black text-amber-950">{vendorName}</div>
+                  <div className="text-xs text-amber-700 font-semibold">
+                    {vendorPhone || (lang === "en" ? "No number saved yet" : "નંબર સેવ નથી")}
+                  </div>
+                </div>
+                {vendorPhone && (
+                  <a
+                    href={`tel:${vendorPhone.replace(/\s+/g, "")}`}
+                    className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black shadow-sm"
+                  >
+                    <Phone className="w-3.5 h-3.5" />
+                    <span>{lang === "en" ? "Call" : "કૉલ"}</span>
+                  </a>
+                )}
+              </div>
+
+              {/* Delivery / Staff Numbers */}
+              {deliveryContacts.map((c) => (
+                <div
+                  key={c.id}
+                  className="flex items-center justify-between p-3.5 rounded-2xl bg-slate-50 border border-slate-200"
+                >
+                  <div>
+                    <div className="text-sm font-bold text-slate-900">{c.name}</div>
+                    <div className="text-xs text-slate-500 font-medium">
+                      {c.role} • <span className="text-slate-700 font-bold">{c.phone}</span>
+                    </div>
+                  </div>
+                  <a
+                    href={`tel:${c.phone.replace(/\s+/g, "")}`}
+                    className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black shadow-sm"
+                  >
+                    <Phone className="w-3.5 h-3.5" />
+                    <span>{lang === "en" ? "Call" : "કૉલ"}</span>
+                  </a>
+                </div>
+              ))}
+
+              {!vendorPhone && deliveryContacts.length === 0 && (
+                <p className="text-xs text-center text-slate-500 py-3">
+                  {lang === "en"
+                    ? "Admin can add phone numbers in Settings."
+                    : "એડમિન Settings માંથી નંબર ઉમેરી શકે છે."}
+                </p>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Login Modal (Supabase Auth) */}
       {showLoginModal && (
         <div className="fixed inset-0 z-[120] bg-stone-950/75 backdrop-blur-sm flex items-center justify-center p-4 no-print">
@@ -813,9 +949,91 @@ export default function App() {
                   type="text"
                   value={vendorName}
                   onChange={(e) => updateSettingValue("vendor", e.target.value)}
-                  className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-sm font-medium focus:ring-2 focus:ring-amber-500 outline-none"
+                  disabled={isSupabaseConfigured && !isAuthenticated}
+                  className="w-full px-3 py-2 bg-white disabled:bg-slate-100 border border-slate-300 rounded-xl text-sm font-medium focus:ring-2 focus:ring-amber-500 outline-none"
                 />
               </div>
+            </div>
+
+            {/* Vendor & Chai Delivery Phone Numbers (Backend Stored & Editable when logged in) */}
+            <div className="mt-4 p-4 bg-white/90 border border-amber-200 rounded-2xl space-y-3">
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <h4 className="text-xs font-black text-amber-900 uppercase tracking-wider flex items-center gap-1.5">
+                  <Phone className="w-3.5 h-3.5 text-emerald-600" />
+                  <span>{lang === "en" ? "Vendor & Delivery Call Numbers" : "ચા વાળા અને ડિલિવરી બોય ના નંબર"}</span>
+                </h4>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  {vendorName} — {lang === "en" ? "Main Phone Number" : "મુખ્ય ફોન નંબર"}
+                </label>
+                <input
+                  type="tel"
+                  value={vendorPhone}
+                  disabled={isSupabaseConfigured && !isAuthenticated}
+                  onChange={(e) => updateSettingValue("vendorPhone", e.target.value)}
+                  placeholder="+91 98765 43210"
+                  className="w-full sm:max-w-xs px-3 py-2 bg-white disabled:bg-slate-100 border border-slate-300 rounded-xl text-sm font-bold focus:ring-2 focus:ring-amber-500 outline-none"
+                />
+              </div>
+
+              {deliveryContacts.length > 0 && (
+                <div className="space-y-2">
+                  {deliveryContacts.map((c) => (
+                    <div key={c.id} className="flex items-center justify-between gap-2 bg-amber-50/70 border border-amber-200 px-3 py-2 rounded-xl text-xs">
+                      <div>
+                        <span className="font-bold text-slate-900">{c.name}</span>{" "}
+                        <span className="text-slate-500">({c.role})</span> —{" "}
+                        <span className="font-bold text-emerald-800">{c.phone}</span>
+                      </div>
+                      {(!isSupabaseConfigured || isAuthenticated) && (
+                        <button
+                          type="button"
+                          onClick={() => removeDeliveryContact(c.id)}
+                          className="p-1.5 text-rose-600 hover:bg-rose-100 rounded-lg"
+                          title="Remove Contact"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {(!isSupabaseConfigured || isAuthenticated) && (
+                <form onSubmit={addDeliveryContact} className="grid grid-cols-1 sm:grid-cols-4 gap-2 pt-1">
+                  <input
+                    type="text"
+                    value={newContactName}
+                    onChange={(e) => setNewContactName(e.target.value)}
+                    placeholder={lang === "en" ? "Person Name" : "નામ (દા.ત. રાજુ)"}
+                    className="px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-medium outline-none focus:ring-2 focus:ring-amber-500"
+                  />
+                  <input
+                    type="text"
+                    value={newContactRole}
+                    onChange={(e) => setNewContactRole(e.target.value)}
+                    placeholder={lang === "en" ? "Role (Delivery Boy)" : "કામ (ચા આપવા વાળા)"}
+                    className="px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-medium outline-none focus:ring-2 focus:ring-amber-500"
+                  />
+                  <input
+                    type="tel"
+                    value={newContactPhone}
+                    onChange={(e) => setNewContactPhone(e.target.value)}
+                    placeholder="+91 98765 43210"
+                    className="px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold outline-none focus:ring-2 focus:ring-amber-500"
+                  />
+                  <button
+                    type="submit"
+                    className="flex items-center justify-center gap-1.5 px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl shadow-sm"
+                  >
+                    <UserPlus className="w-3.5 h-3.5" />
+                    <span>{lang === "en" ? "Add Number" : "નંબર ઉમેરો"}</span>
+                  </button>
+                </form>
+              )}
             </div>
 
             {/* Cloud Database Status */}
@@ -925,6 +1143,7 @@ export default function App() {
                 onQuickSubMorning={() => incrementDay(currentTodayDate, "morning", -1)}
                 onQuickAddAfternoon={() => incrementDay(currentTodayDate, "afternoon", 1)}
                 onQuickSubAfternoon={() => incrementDay(currentTodayDate, "afternoon", -1)}
+                onOpenContacts={() => setShowContactsModal(true)}
                 onSwitchToEntry={() => setActiveView("notebook")}
               />
             </Suspense>

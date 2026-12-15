@@ -5,7 +5,7 @@ import { EffectComposer } from "three/examples/jsm/postprocessing/EffectComposer
 import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
 import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPass.js";
 import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
-import { Camera, Coffee, Edit3, Eye, Maximize2, Minimize2, Pause, Play, RotateCcw } from "lucide-react";
+import { Camera, Coffee, Edit3, Eye, Maximize2, Minimize2, Pause, Phone, Play, RotateCcw } from "lucide-react";
 
 /* Look & feel knobs: tweak these if the scene feels too bright / too glowy on your screen */
 const LOOK = {
@@ -2547,6 +2547,7 @@ export default function TeaStallScene3D({
   ratePerCup = 10,
   lang = "en",
   fullscreen = false,
+  onOpenContacts,
   onSwitchToEntry
 }) {
   const wrapperRef = useRef(null);
@@ -3069,6 +3070,17 @@ export default function TeaStallScene3D({
                 {fullActive ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
               </button>
             </>
+          )}
+          {onOpenContacts && (
+            <button
+              type="button"
+              onClick={onOpenContacts}
+              className="pointer-events-auto flex items-center gap-1.5 px-3 py-2.5 rounded-2xl bg-emerald-600/90 hover:bg-emerald-500 text-white text-xs sm:text-sm font-black shadow-xl transition active:scale-95"
+              title={lang === "en" ? "Call Chai Numbers" : "ચા ના નંબર"}
+            >
+              <Phone className="w-4 h-4" />
+              <span className="hidden sm:inline">{lang === "en" ? "Call Chai" : "કૉલ"}</span>
+            </button>
           )}
           {onSwitchToEntry && (
             <button

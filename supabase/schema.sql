@@ -9,8 +9,14 @@ create table if not exists public.app_settings (
   rate_per_cup numeric not null default 10,
   office_name text not null default 'Office Tea Log',
   vendor_name text not null default 'Tea Vendor (Chai Stall)',
+  vendor_phone text not null default '',
+  delivery_contacts jsonb not null default '[]'::jsonb,
   updated_at timestamptz not null default now()
 );
+
+-- Safely add contact columns if table already exists
+alter table public.app_settings add column if not exists vendor_phone text not null default '';
+alter table public.app_settings add column if not exists delivery_contacts jsonb not null default '[]'::jsonb;
 
 -- Insert default row if not exists
 insert into public.app_settings (id, rate_per_cup, office_name, vendor_name)
