@@ -173,6 +173,7 @@ export default function App() {
 
   const handleLogout = async () => {
     if (!supabase) return;
+    setShowSettings(false);
     await supabase.auth.signOut();
   };
 
@@ -638,14 +639,16 @@ export default function App() {
               <span>{lang === "en" ? "Call Chai" : "કૉલ નંબર"}</span>
             </button>
 
-            <button
-              onClick={() => setShowSettings(!showSettings)}
-              className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-950/80 hover:bg-amber-950 text-amber-200 text-xs font-semibold rounded-xl border border-amber-700/60 transition-all shadow-sm"
-              title="Change Rate & Settings"
-            >
-              <Settings className="w-3.5 h-3.5" />
-              <span>Rate: ₹{ratePerCup}</span>
-            </button>
+            {(!isSupabaseConfigured || isAuthenticated) && (
+              <button
+                onClick={() => setShowSettings(!showSettings)}
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-950/80 hover:bg-amber-950 text-amber-200 text-xs font-semibold rounded-xl border border-amber-700/60 transition-all shadow-sm"
+                title="Change Rate & Settings"
+              >
+                <Settings className="w-3.5 h-3.5" />
+                <span>Rate: ₹{ratePerCup}</span>
+              </button>
+            )}
 
             <button
               onClick={() => window.print()}
@@ -694,7 +697,12 @@ export default function App() {
               </button>
 
               {/* Editable or Locked Indicator */}
-              {isCurrentMonthThisMonth ? (
+              {isSupabaseConfigured && !isAuthenticated ? (
+                <span className="px-2.5 py-1 bg-amber-950/70 text-amber-300 border border-amber-700/70 rounded-lg text-xs font-bold flex items-center gap-1">
+                  <Lock className="w-3 h-3 text-amber-400" />
+                  <span>{lang === "en" ? "View Only (Login to Edit)" : "માત્ર જોવા માટે (એડિટ માટે લૉગિન)"}</span>
+                </span>
+              ) : isCurrentMonthThisMonth ? (
                 <span className="px-2.5 py-1 bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 rounded-lg text-xs font-bold flex items-center gap-1">
                   <Unlock className="w-3 h-3" />
                   <span>{lang === "en" ? "Current Month (Editable)" : "ચાલુ મહિનો (એડિટ ચાલુ)"}</span>
@@ -901,8 +909,8 @@ export default function App() {
         </div>
       )}
 
-      {/* Settings Modal */}
-      {showSettings && (
+      {/* Settings Modal (Only when logged in or local mode) */}
+      {showSettings && (!isSupabaseConfigured || isAuthenticated) && (
         <div className="max-w-7xl mx-auto px-4 sm:px-6 my-4 no-print">
           <div className="bg-amber-50 border-2 border-amber-300 p-5 rounded-2xl shadow-lg">
             <h3 className="text-sm font-bold text-amber-900 uppercase tracking-wider mb-3 flex items-center gap-2">
