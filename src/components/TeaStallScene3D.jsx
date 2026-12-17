@@ -9,14 +9,14 @@ import { Camera, Coffee, Edit3, Eye, Maximize2, Minimize2, Pause, Phone, Play, R
 
 /* Look & feel knobs: tweak these if the scene feels too bright / too glowy on your screen */
 const LOOK = {
-  exposure: 0.82,
-  envIntensity: 0.42,
-  hemi: 0.32,
-  windowGlow: 1.25,
-  bloomStrength: 0.16,
-  bloomRadius: 0.45,
-  bloomThreshold: 1.0,
-  fogDensity: 0.0048
+  exposure: 0.96,
+  envIntensity: 0.58,
+  hemi: 0.85,
+  windowGlow: 0.08,
+  bloomStrength: 0.1,
+  bloomRadius: 0.35,
+  bloomThreshold: 0.96,
+  fogDensity: 0.0032
 };
 
 /* ------------------------------------------------------------------ */
@@ -633,14 +633,11 @@ function glowTexture(stops) {
 function skyTexture() {
   return canvasTex(8, 512, (ctx, w, h) => {
     const g = ctx.createLinearGradient(0, 0, 0, h);
-    g.addColorStop(0.0, "#0e1535");
-    g.addColorStop(0.18, "#1d2a5c");
-    g.addColorStop(0.34, "#4b3f7a");
-    g.addColorStop(0.43, "#9a5a85");
-    g.addColorStop(0.475, "#e7806a");
-    g.addColorStop(0.5, "#ffb066");
-    g.addColorStop(0.52, "#f2b27d");
-    g.addColorStop(1.0, "#c9906e");
+    g.addColorStop(0.0, "#1d4ed8");
+    g.addColorStop(0.25, "#3b82f6");
+    g.addColorStop(0.45, "#93c5fd");
+    g.addColorStop(0.52, "#e0f2fe");
+    g.addColorStop(1.0, "#bae6fd");
     ctx.fillStyle = g;
     ctx.fillRect(0, 0, w, h);
   });
@@ -747,7 +744,26 @@ function createSteamTexture() {
 /*  Dynamic canvases (data-driven — logic unchanged)                   */
 /* ------------------------------------------------------------------ */
 
-function drawSignboardCanvas(canvas, vendorName, officeName) {
+let _signPosterImg = null;
+let _signPosterLoaded = false;
+const _signPosterCallbacks = new Set();
+
+function getSignPosterImage(onReady) {
+  if (!_signPosterImg) {
+    _signPosterImg = new Image();
+    _signPosterImg.onload = () => {
+      _signPosterLoaded = true;
+      _signPosterCallbacks.forEach((cb) => cb());
+      _signPosterCallbacks.clear();
+    };
+    _signPosterImg.src = `${import.meta.env.BASE_URL}stall-poster.jpg`;
+  }
+  if (_signPosterLoaded) return _signPosterImg;
+  if (onReady) _signPosterCallbacks.add(onReady);
+  return null;
+}
+
+function drawSignboardCanvas(canvas, vendorName, officeName, onImageReady) {
   const ctx = canvas.getContext("2d");
   const w = canvas.width;
   const h = canvas.height;
@@ -772,19 +788,45 @@ function drawSignboardCanvas(canvas, vendorName, officeName) {
   ctx.lineWidth = 2;
   ctx.strokeRect(28, 28, w - 56, h - 56);
 
+  // Fit portrait photo neatly inside left side of signboard
+  const img = getSignPosterImage(() => {
+    drawSignboardCanvas(canvas, vendorName, officeName);
+    onImageReady?.();
+  });
+  const px = 42;
+  const py = 36;
+  const pw = 96;
+  const ph = 120;
+  if (img) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(px, py, pw, ph);
+    ctx.clip();
+    // Cover-crop portrait inside frame
+    const scale = Math.max(pw / img.width, ph / img.height);
+    const dw = img.width * scale;
+    const dh = img.height * scale;
+    ctx.drawImage(img, px + (pw - dw) / 2, py + (ph - dh) / 2, dw, dh);
+    ctx.restore();
+  }
+  ctx.strokeStyle = "#fbbf24";
+  ctx.lineWidth = 4;
+  ctx.strokeRect(px, py, pw, ph);
+
+  const textCenterX = (px + pw + w - 28) / 2;
   ctx.fillStyle = "#fef3c7";
   ctx.textAlign = "center";
-  ctx.font = "bold 54px Outfit, sans-serif";
-  const title = (vendorName || "Chai Stall").slice(0, 26);
+  ctx.font = "bold 50px Outfit, sans-serif";
+  const title = (vendorName || "Chai Stall").slice(0, 24);
   ctx.shadowColor = "rgba(0,0,0,0.55)";
   ctx.shadowBlur = 6;
   ctx.shadowOffsetY = 3;
-  ctx.fillText(`☕ ${title}`, w / 2, 92);
+  ctx.fillText(`☕ ${title}`, textCenterX, 92);
 
   ctx.fillStyle = "#fcd34d";
-  ctx.font = "600 28px Outfit, sans-serif";
-  const sub = (officeName || "City Tea Counter").slice(0, 34);
-  ctx.fillText(sub, w / 2, 142);
+  ctx.font = "600 26px Outfit, sans-serif";
+  const sub = (officeName || "City Tea Counter").slice(0, 32);
+  ctx.fillText(sub, textCenterX, 140);
   ctx.shadowColor = "transparent";
   ctx.shadowBlur = 0;
   ctx.shadowOffsetY = 0;
@@ -922,6 +964,7 @@ function createPerson(opt, shared) {
     mustache = false,
     behavior = "idle",
     glass = false,
+    sit = false,
     phase = 0
   } = opt;
 
@@ -935,11 +978,21 @@ function createPerson(opt, shared) {
   const mkLeg = (x) => {
     const p = new THREE.Group();
     p.position.set(x, 0.92, 0);
-    const leg = new THREE.Mesh(new THREE.CapsuleGeometry(0.085, 0.62, 4, 10), pantsM);
-    leg.position.y = -0.4;
+    const thigh = new THREE.Mesh(new THREE.CapsuleGeometry(0.085, 0.28, 4, 10), pantsM);
+    thigh.position.y = -0.19;
+    const knee = new THREE.Group();
+    knee.position.y = -0.4;
+    const shin = new THREE.Mesh(new THREE.CapsuleGeometry(0.078, 0.3, 4, 10), pantsM);
+    shin.position.y = -0.2;
     const shoe = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.09, 0.29), shoeM);
-    shoe.position.set(0, -0.86, 0.06);
-    p.add(leg, shoe);
+    shoe.position.set(0, -0.46, 0.06);
+    knee.add(shin, shoe);
+    p.add(thigh, knee);
+    p.userData.knee = knee;
+    if (sit) {
+      p.rotation.x = -Math.PI / 2;
+      knee.rotation.x = Math.PI / 2;
+    }
     g.add(p);
     return p;
   };
@@ -1119,7 +1172,54 @@ function createPerson(opt, shared) {
   };
   update(0);
 
-  return { group: g, head, update };
+  const setMode = (mode, hasCup = true, t = 0) => {
+    if (heldGlass) heldGlass.visible = hasCup;
+    if (mode === "walk") {
+      const w = Math.sin(t * 4.5 + phase);
+      legL.rotation.x = w * 0.52;
+      legR.rotation.x = -w * 0.52;
+      legL.userData.knee.rotation.x = 0.08;
+      legR.userData.knee.rotation.x = 0.08;
+      armL.sh.rotation.x = -w * 0.42;
+      if (hasCup && glassArm === armR) {
+        armR.sh.rotation.x = -0.65;
+        armR.el.rotation.x = -0.9;
+      } else {
+        armR.sh.rotation.x = w * 0.42;
+        armR.el.rotation.x = 0;
+      }
+      head.rotation.y = Math.sin(t * 0.7 + phase) * 0.1;
+      head.rotation.x = 0;
+    } else if (mode === "wait") {
+      legL.rotation.x = 0;
+      legR.rotation.x = 0;
+      legL.userData.knee.rotation.x = 0;
+      legR.userData.knee.rotation.x = 0;
+      armL.sh.rotation.x = 0.05;
+      armR.sh.rotation.x = hasCup ? -0.75 : -0.35 + Math.sin(t * 2 + phase) * 0.08;
+      armR.el.rotation.x = hasCup ? -1.1 : -0.5;
+      head.rotation.y = Math.sin(t * 0.8 + phase) * 0.18;
+      head.rotation.x = 0;
+    } else if (mode === "sit") {
+      legL.rotation.x = -Math.PI / 2;
+      legR.rotation.x = -Math.PI / 2;
+      legL.userData.knee.rotation.x = Math.PI / 2;
+      legR.userData.knee.rotation.x = Math.PI / 2;
+      armL.sh.rotation.x = -0.25;
+      const sipping = Math.max(0, Math.sin(t * 0.9 + phase));
+      if (glassArm) {
+        glassArm.sh.rotation.x = -0.85 - sipping * 0.25;
+        glassArm.el.rotation.x = -1.55 - sipping * 0.45;
+      }
+      head.rotation.y = Math.sin(t * 0.7 + phase) * 0.18;
+      head.rotation.x = -sipping * 0.12;
+    }
+    if (heldGlass && glassArm) {
+      heldGlass.rotation.x = -(glassArm.sh.rotation.x + glassArm.el.rotation.x);
+    }
+  };
+
+  return { group: g, head, update, setMode };
 }
 
 /* ------------------------------------------------------------------ */
@@ -1255,7 +1355,7 @@ export function buildStallWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile
   const updaters = [];
   const tmp = new THREE.Object3D();
 
-  const fogColor = 0xd8a083;
+  const fogColor = 0xc7e2f8;
   scene.background = new THREE.Color(fogColor);
   scene.fog = new THREE.FogExp2(fogColor, LOOK.fogDensity);
 
@@ -1305,27 +1405,6 @@ export function buildStallWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile
   sunCore.renderOrder = -9;
   scene.add(sunHalo, sunCore);
 
-  // stars
-  {
-    const n = 280;
-    const pos = new Float32Array(n * 3);
-    for (let i = 0; i < n; i++) {
-      const az = rng() * Math.PI * 2;
-      const el = 0.35 + rng() * 1.1;
-      pos[i * 3] = Math.cos(az) * Math.cos(el) * 480;
-      pos[i * 3 + 1] = Math.sin(el) * 480;
-      pos[i * 3 + 2] = Math.sin(az) * Math.cos(el) * 480;
-    }
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
-    const stars = new THREE.Points(
-      geo,
-      new THREE.PointsMaterial({ color: 0xffffff, size: 1.6, sizeAttenuation: false, transparent: true, opacity: 0.55, fog: false, depthWrite: false, toneMapped: false })
-    );
-    stars.renderOrder = -9.5;
-    scene.add(stars);
-  }
-
   // clouds
   const cloudGroup = new THREE.Group();
   scene.add(cloudGroup);
@@ -1335,9 +1414,9 @@ export function buildStallWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile
       const sp = new THREE.Sprite(
         new THREE.SpriteMaterial({
           map: ct,
-          color: i % 2 ? 0xffb89a : 0xe9a5b5,
+          color: 0xffffff,
           transparent: true,
-          opacity: 0.55 + rng() * 0.25,
+          opacity: 0.65 + rng() * 0.25,
           depthWrite: false,
           fog: false,
           toneMapped: false
@@ -1355,36 +1434,36 @@ export function buildStallWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile
     cloudGroup.rotation.y += dt * 0.0025;
   });
 
-  /* ---------------- Lights ---------------- */
-  scene.add(new THREE.HemisphereLight(0xffc9a0, 0x3d2f45, LOOK.hemi));
+  /* ---------------- Lights (Bright Daylight) ---------------- */
+  scene.add(new THREE.HemisphereLight(0xdbeafe, 0x78716c, LOOK.hemi));
 
-  const sun = new THREE.DirectionalLight(0xffa860, 2.6);
-  sun.position.set(-10, 5.5, -12);
+  const sun = new THREE.DirectionalLight(0xfffbeb, 2.8);
+  sun.position.set(-14, 22, 12);
   sun.castShadow = true;
   sun.shadow.mapSize.set(mobile ? 512 : 1024, mobile ? 512 : 1024);
-  sun.shadow.camera.left = -7.5;
-  sun.shadow.camera.right = 7.5;
-  sun.shadow.camera.top = 7.5;
-  sun.shadow.camera.bottom = -7.5;
+  sun.shadow.camera.left = -9.5;
+  sun.shadow.camera.right = 9.5;
+  sun.shadow.camera.top = 9.5;
+  sun.shadow.camera.bottom = -9.5;
   sun.shadow.camera.near = 0.5;
-  sun.shadow.camera.far = 45;
+  sun.shadow.camera.far = 55;
   sun.shadow.bias = -0.0004;
   sun.shadow.normalBias = 0.03;
   scene.add(sun);
 
-  const fill = new THREE.DirectionalLight(0xffd2a0, 1.1);
-  fill.position.set(5, 6, 11);
+  const fill = new THREE.DirectionalLight(0xe0f2fe, 0.95);
+  fill.position.set(8, 10, 14);
   scene.add(fill);
 
-  const coolRim = new THREE.DirectionalLight(0x8aa4ff, 0.45);
-  coolRim.position.set(10, 4, -3);
+  const coolRim = new THREE.DirectionalLight(0xbae6fd, 0.45);
+  coolRim.position.set(10, 6, -8);
   scene.add(coolRim);
 
-  const bulbLight = new THREE.PointLight(0xffb45e, 8.5, 7.5, 2);
+  const bulbLight = new THREE.PointLight(0xffd28a, 1.5, 6.5, 2);
   bulbLight.position.set(0, 2.6, 0.8);
   scene.add(bulbLight);
 
-  const innerLight = new THREE.PointLight(0xffa94d, 3.2, 4.5, 2);
+  const innerLight = new THREE.PointLight(0xffe4b5, 1.2, 4.5, 2);
   innerLight.position.set(0, 2.3, -0.4);
   scene.add(innerLight);
 
@@ -1474,6 +1553,46 @@ export function buildStallWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile
   groundFar.position.y = -0.13;
   scene.add(groundFar);
 
+  // 4 Outgoing City Avenues from the Circle (North, South, East, West)
+  {
+    const aveLen = 95;
+    const aveW = 7.2;
+    const addAvenue = (x, z, rotY) => {
+      const ag = new THREE.Group();
+      const surf = new THREE.Mesh(new THREE.PlaneGeometry(aveW, aveLen), roadMat);
+      surf.rotation.x = -Math.PI / 2;
+      surf.position.y = 0.012;
+      surf.receiveShadow = true;
+      ag.add(surf);
+      // Dashed center line
+      for (let d = -aveLen / 2 + 3; d < aveLen / 2 - 2; d += 4.5) {
+        const dash = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.015, 2.0), paint);
+        dash.position.set(0, 0.018, d);
+        ag.add(dash);
+      }
+      // Side kerbs
+      for (const sx of [-aveW / 2 - 0.15, aveW / 2 + 0.15]) {
+        const kerb = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.08, aveLen), std(0x8c847b, 0.9));
+        kerb.position.set(sx, 0.03, 0);
+        ag.add(kerb);
+      }
+      // Zebra crossing near circle entrance
+      for (let zx = -2.7; zx <= 2.7; zx += 0.9) {
+        const zb = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.016, 2.4), paint);
+        zb.position.set(zx, 0.019, -aveLen / 2 + 2.2);
+        ag.add(zb);
+      }
+      ag.position.set(x, 0, z);
+      ag.rotation.y = rotY;
+      scene.add(ag);
+    };
+    const mid = 19.3 + aveLen / 2;
+    addAvenue(0, mid, 0); // South (+z)
+    addAvenue(0, -mid, Math.PI); // North (-z)
+    addAvenue(mid, 0, Math.PI / 2); // East (+x)
+    addAvenue(-mid, 0, -Math.PI / 2); // West (-x)
+  }
+
   /* ---------------- City ---------------- */
   const palette = [0xe9dcc0, 0xcf8e6b, 0xb9c7cc, 0xe6aaa4, 0xa39a90, 0xe8bd55, 0x93b8a4, 0xd9d2c5];
   const roofMat = std(0x6b6560, 0.95);
@@ -1554,6 +1673,16 @@ export function buildStallWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile
       const h = floors * FLOOR_H;
       const d = lerpR(L.depth[0], L.depth[1]);
       const r = lerpR(L.r0, L.r1);
+      const bx = Math.cos(theta) * r;
+      const bz = Math.sin(theta) * r;
+      const onRoad = r < 118 && (Math.abs(bx) < 6.8 || Math.abs(bz) < 6.8);
+      const inPark = r < 56 && bx > 7 && bz < -7;
+      const inMall = r < 52 && bx < -7 && bz < -7;
+      const inShops = r < 46 && bx < -7 && bz > 7;
+      if (onRoad || inPark || inMall || inShops) {
+        theta += (w + lerpR(L.gap[0], L.gap[1])) / r;
+        continue;
+      }
 
       const b = new THREE.Group();
       const baseFaces = facadeFaces[(rng() * facadeFaces.length) | 0];
@@ -1629,6 +1758,101 @@ export function buildStallWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile
     blinkMat.emissiveIntensity = on ? 3.2 : 0.1;
   });
 
+  /* ---------------- Custom City Zones: Mall, Park/Garden & Market Shops ---------------- */
+  {
+    // 1) CITY CENTRAL MALL (North-West Quadrant)
+    const mall = new THREE.Group();
+    const mallBody = new THREE.Mesh(new THREE.BoxGeometry(17, 9.5, 11), std(0xe2e8f0, 0.5));
+    mallBody.position.y = 4.75;
+    mall.add(mallBody);
+    const mallGlass = new THREE.Mesh(
+      new THREE.BoxGeometry(13.5, 7.2, 0.35),
+      std(0x38bdf8, 0.15, { metalness: 0.75, transparent: true, opacity: 0.85 })
+    );
+    mallGlass.position.set(0, 4.6, 5.55);
+    mall.add(mallGlass);
+    const canopy = new THREE.Mesh(new THREE.BoxGeometry(9.5, 0.45, 3.2), std(0x0f172a, 0.4));
+    canopy.position.set(0, 2.8, 6.8);
+    mall.add(canopy);
+    const mallSign = new THREE.Mesh(
+      new THREE.PlaneGeometry(11, 2.1),
+      new THREE.MeshBasicMaterial({ map: shopSignTexture("CITY CENTRAL MALL", "#0f172a", "#38bdf8", aniso) })
+    );
+    mallSign.position.set(0, 9.8, 5.6);
+    mall.add(mallSign);
+    mall.position.set(-25, 0, -24);
+    mall.rotation.y = Math.PI / 4;
+    scene.add(enableShadows(mall));
+
+    // 2) CITY PARK & GARDEN (North-East Quadrant)
+    const park = new THREE.Group();
+    const lawn = new THREE.Mesh(new THREE.BoxGeometry(22, 0.14, 20), std(0x2d7a34, 0.92));
+    lawn.position.y = 0.07;
+    park.add(lawn);
+    const pathMat = std(0xd6d3d1, 0.85);
+    const pathH = new THREE.Mesh(new THREE.BoxGeometry(21, 0.16, 2.2), pathMat);
+    pathH.position.y = 0.08;
+    const pathV = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.16, 19), pathMat);
+    pathV.position.y = 0.08;
+    park.add(pathH, pathV);
+    // Park gazebo in center
+    const gazBase = new THREE.Mesh(new THREE.CylinderGeometry(2.2, 2.4, 0.3, 12), pathMat);
+    gazBase.position.y = 0.25;
+    park.add(gazBase);
+    for (let p = 0; p < 6; p++) {
+      const ang = (p / 6) * Math.PI * 2;
+      const post = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 2.6, 8), std(0x78350f, 0.7));
+      post.position.set(Math.cos(ang) * 1.8, 1.5, Math.sin(ang) * 1.8);
+      park.add(post);
+    }
+    const gazRoof = new THREE.Mesh(new THREE.ConeGeometry(2.6, 1.2, 12), std(0xb91c1c, 0.65));
+    gazRoof.position.y = 3.3;
+    park.add(gazRoof);
+    // Park trees & benches
+    const pkTrunk = std(0x5c3a21, 0.9);
+    const pkLeaf = std(0x16a34a, 0.82);
+    [[-7, -6], [7, -6], [-7, 6], [7, 6], [-4, -8], [5, 7]].forEach(([tx, tz]) => {
+      const tr = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.32, 2.4, 8), pkTrunk);
+      tr.position.set(tx, 1.2, tz);
+      const cr = new THREE.Mesh(new THREE.IcosahedronGeometry(1.5, 1), pkLeaf);
+      cr.position.set(tx, 3.2, tz);
+      park.add(tr, cr);
+    });
+    park.position.set(24, 0, -24);
+    park.rotation.y = -Math.PI / 4;
+    scene.add(enableShadows(park));
+
+    // 3) MARKET SHOPS ROW (South-West Quadrant)
+    const shopsRow = new THREE.Group();
+    const shopDefs = [
+      { title: "FRESH BAKERY", bg: "#451a03", fg: "#fbbf24", wall: 0xfef3c7, awn: 0xd97706 },
+      { title: "CITY MEDICAL", bg: "#064e3b", fg: "#6ee7b7", wall: 0xe0f2fe, awn: 0x059669 },
+      { title: "MOBILE HUB", bg: "#1e1b4b", fg: "#38bdf8", wall: 0xf1f5f9, awn: 0x2563eb },
+      { title: "ROYAL SWEETS", bg: "#500724", fg: "#f9a8d4", wall: 0xffe4e6, awn: 0xdb2777 }
+    ];
+    shopDefs.forEach((sd, idx) => {
+      const sg = new THREE.Group();
+      const body = new THREE.Mesh(new THREE.BoxGeometry(4.4, 4.2, 4.8), std(sd.wall, 0.82));
+      body.position.y = 2.1;
+      sg.add(body);
+      const awn = new THREE.Mesh(new THREE.BoxGeometry(4.2, 0.22, 1.2), std(sd.awn, 0.6));
+      awn.position.set(0, 2.4, 2.8);
+      awn.rotation.x = 0.25;
+      sg.add(awn);
+      const board = new THREE.Mesh(
+        new THREE.PlaneGeometry(3.8, 0.95),
+        new THREE.MeshBasicMaterial({ map: shopSignTexture(sd.title, sd.bg, sd.fg, aniso) })
+      );
+      board.position.set(0, 3.6, 2.45);
+      sg.add(board);
+      sg.position.set(-7.2 + idx * 4.8, 0, 0);
+      shopsRow.add(sg);
+    });
+    shopsRow.position.set(-24, 0, 23);
+    shopsRow.rotation.y = (3 * Math.PI) / 4;
+    scene.add(enableShadows(shopsRow));
+  }
+
   /* distant hazy skyline wrapped around the horizon */
   [
     { R: 440, H: 170, far: true, order: -7 },
@@ -1648,14 +1872,14 @@ export function buildStallWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile
 
   /* ---------------- Street furniture ---------------- */
   const poleMat = std(0x2a2a2e, 0.6, { metalness: 0.5 });
-  const lampBulbMat = new THREE.MeshStandardMaterial({ color: 0xffe2b0, emissive: 0xffc27a, emissiveIntensity: 3.5 });
+  const lampBulbMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.35, metalness: 0.1 });
   const lampGlowTex = glowTexture([
     [0, "rgba(255,214,150,0.9)"],
     [0.35, "rgba(255,170,90,0.35)"],
     [1, "rgba(255,150,70,0)"]
   ]);
   const lampTops = [];
-  const makeLamp = (x, z, rot = 0, real = false) => {
+  const makeLamp = (x, z, rot = 0) => {
     const g = new THREE.Group();
     const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.1, 4.4, 10), poleMat);
     pole.position.y = 2.2;
@@ -1667,20 +1891,10 @@ export function buildStallWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile
     head.position.set(0.8, 4.32, 0);
     const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.1, 10, 8), lampBulbMat);
     bulb.position.set(0.8, 4.2, 0);
-    const glow = new THREE.Sprite(
-      new THREE.SpriteMaterial({ map: lampGlowTex, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true, opacity: 0.85 })
-    );
-    glow.position.set(0.8, 4.2, 0);
-    glow.scale.set(2.8, 2.8, 1);
-    g.add(pole, base, arm, head, bulb, glow);
+    g.add(pole, base, arm, head, bulb);
     g.position.set(x, 0, z);
     g.rotation.y = rot;
     scene.add(enableShadows(g, true, false));
-    if (real) {
-      const pl = new THREE.PointLight(0xffc27a, 18, 12, 2);
-      pl.position.set(Math.cos(rot) * 0.8 + x, 4.1, z - Math.sin(rot) * 0.8);
-      scene.add(pl);
-    }
     lampTops.push(new THREE.Vector3(x + Math.cos(rot) * 0.05, 4.3, z - Math.sin(rot) * 0.05));
     return g;
   };
@@ -1819,46 +2033,6 @@ export function buildStallWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile
       });
     }
     scene.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(wirePts), new THREE.LineBasicMaterial({ color: 0x15151a })));
-
-    // floating dust motes catching the warm stall light
-    const dustN = 220;
-    const dustPos = new Float32Array(dustN * 3);
-    const dustSeed = new Float32Array(dustN);
-    for (let i = 0; i < dustN; i++) {
-      dustPos[i * 3] = (rng() - 0.5) * 11;
-      dustPos[i * 3 + 1] = 0.3 + rng() * 4.5;
-      dustPos[i * 3 + 2] = -2 + rng() * 8;
-      dustSeed[i] = rng() * 6.28;
-    }
-    const dustGeo = new THREE.BufferGeometry();
-    dustGeo.setAttribute("position", new THREE.BufferAttribute(dustPos, 3));
-    const dust = new THREE.Points(
-      dustGeo,
-      new THREE.PointsMaterial({
-        map: glowTexture([
-          [0, "rgba(255,232,195,0.9)"],
-          [1, "rgba(255,232,195,0)"]
-        ]),
-        size: 7,
-        sizeAttenuation: false,
-        transparent: true,
-        opacity: 0.3,
-        depthWrite: false,
-        blending: THREE.AdditiveBlending
-      })
-    );
-    dust.frustumCulled = false;
-    scene.add(dust);
-    updaters.push((t, dt) => {
-      for (let i = 0; i < dustN; i++) {
-        const k = i * 3;
-        dustPos[k] += Math.sin(t * 0.35 + dustSeed[i]) * dt * 0.06;
-        dustPos[k + 1] += dt * (0.03 + (dustSeed[i] % 1) * 0.04);
-        dustPos[k + 2] += Math.cos(t * 0.3 + dustSeed[i]) * dt * 0.06;
-        if (dustPos[k + 1] > 4.8) dustPos[k + 1] = 0.3;
-      }
-      dustGeo.attributes.position.needsUpdate = true;
-    });
   }
 
   /* ================================================================ */
@@ -1934,31 +2108,6 @@ export function buildStallWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile
   );
   valance.position.set(0, 2.2, 1.86);
   stall.add(valance);
-
-  // marigold garlands
-  {
-    const beadGeo = new THREE.SphereGeometry(0.052, 8, 6);
-    const count = 3 * 34;
-    const garland = new THREE.InstancedMesh(beadGeo, new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.8 }), count);
-    const col = new THREE.Color();
-    const x0 = -1.95;
-    const sw = 3.9 / 3;
-    let k = 0;
-    for (let s = 0; s < 3; s++) {
-      for (let i = 0; i < 34; i++) {
-        const t = i / 33;
-        tmp.position.set(x0 + s * sw + t * sw, 2.2 - Math.sin(t * Math.PI) * 0.2 - 0.06, 1.88);
-        tmp.rotation.set(0, 0, 0);
-        tmp.scale.setScalar(0.9 + rng() * 0.3);
-        tmp.updateMatrix();
-        garland.setMatrixAt(k, tmp.matrix);
-        garland.setColorAt(k, col.setHex(rng() < 0.68 ? 0xff8a00 : 0xffc400));
-        k++;
-      }
-    }
-    tmp.scale.setScalar(1);
-    stall.add(garland);
-  }
 
   // signboard on roof
   const signFrame = new THREE.Mesh(new THREE.BoxGeometry(3.3, 0.86, 0.1), darkWood);
@@ -2059,57 +2208,7 @@ export function buildStallWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile
   stall.add(counterTop);
   const TOP = F + 1.06; // y of counter surface
 
-  // stove, burner, flames
-  const stove = new THREE.Mesh(new THREE.BoxGeometry(1.55, 0.08, 0.52), darkSteel);
-  stove.position.set(-0.8, TOP + 0.04, 0.62);
-  stall.add(stove);
-  const flameMat = new THREE.MeshBasicMaterial({ color: 0x5ab4ff });
-  const flameTipMat = new THREE.MeshBasicMaterial({ color: 0xffa733 });
-  const flames = [];
-  [-1.1, -0.45].forEach((fx) => {
-    const trivet = new THREE.Mesh(new THREE.TorusGeometry(0.16, 0.012, 6, 20), darkSteel);
-    trivet.rotation.x = Math.PI / 2;
-    trivet.position.set(fx, TOP + 0.2, 0.62);
-    stall.add(trivet);
-    for (let i = 0; i < 12; i++) {
-      const a = (i / 12) * Math.PI * 2;
-      const cone = new THREE.Mesh(new THREE.ConeGeometry(0.02, 0.1, 6), i % 3 === 0 ? flameTipMat : flameMat);
-      cone.position.set(fx + Math.cos(a) * 0.12, TOP + 0.13, 0.62 + Math.sin(a) * 0.12);
-      stall.add(cone);
-      flames.push({ cone, phase: rng() * 6 });
-    }
-  });
-  updaters.push((t) => {
-    flames.forEach((f) => {
-      f.cone.scale.y = 0.8 + Math.sin(t * 16 + f.phase) * 0.28;
-    });
-  });
-
-  // big chai pot (tapeli)
   const sootMat = std(0x8a8f96, 0.4, { metalness: 0.9 });
-  const potPts = [
-    [0, 0],
-    [0.28, 0],
-    [0.31, 0.03],
-    [0.37, 0.28],
-    [0.39, 0.34],
-    [0.35, 0.34],
-    [0.33, 0.3],
-    [0.3, 0.06],
-    [0, 0.06]
-  ].map(([x, y]) => new THREE.Vector2(x, y));
-  const pot = new THREE.Mesh(new THREE.LatheGeometry(potPts, 36), sootMat);
-  pot.position.set(-1.1, TOP + 0.24, 0.62);
-  stall.add(pot);
-  const potChai = new THREE.Mesh(new THREE.CircleGeometry(0.33, 28), std(0xb86a2a, 0.2, { emissive: 0x2a1004 }));
-  potChai.rotation.x = -Math.PI / 2;
-  potChai.position.set(-1.1, TOP + 0.24 + 0.27, 0.62);
-  stall.add(potChai);
-  [-1, 1].forEach((s) => {
-    const ear = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.05, 0.05), darkWood);
-    ear.position.set(-1.1 + s * 0.4, TOP + 0.24 + 0.28, 0.62);
-    stall.add(ear);
-  });
 
   // chai kettle (kitli)
   const kettle = new THREE.Group();
@@ -2149,9 +2248,148 @@ export function buildStallWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile
     ]);
     kettle.add(new THREE.Mesh(new THREE.TubeGeometry(curve, 20, 0.022, 8, false), std(0x1a1a1a, 0.6)));
   }
-  kettle.position.set(-0.45, TOP + 0.24, 0.62);
+  kettle.position.set(-0.45, TOP, 0.62);
   kettle.rotation.y = 0.2;
   stall.add(kettle);
+
+  // Outdoor Side Bhatti Stand (outside the stall on the left) & Live Chai-Making Process
+  {
+    const bx = -2.85;
+    const bz = 0.45;
+    const bTop = 0.92;
+    const bhattiGroup = new THREE.Group();
+    const bFrame = new THREE.Mesh(new THREE.BoxGeometry(1.05, bTop, 0.82), darkSteel);
+    bFrame.position.set(bx, bTop / 2, bz);
+    bhattiGroup.add(bFrame);
+
+    const flameMat = new THREE.MeshBasicMaterial({ color: 0x5ab4ff });
+    const flameTipMat = new THREE.MeshBasicMaterial({ color: 0xffa733 });
+    const flames = [];
+    const trivet = new THREE.Mesh(new THREE.TorusGeometry(0.18, 0.014, 6, 20), darkSteel);
+    trivet.rotation.x = Math.PI / 2;
+    trivet.position.set(bx, bTop + 0.14, bz);
+    bhattiGroup.add(trivet);
+    for (let i = 0; i < 12; i++) {
+      const a = (i / 12) * Math.PI * 2;
+      const cone = new THREE.Mesh(new THREE.ConeGeometry(0.022, 0.11, 6), i % 3 === 0 ? flameTipMat : flameMat);
+      cone.position.set(bx + Math.cos(a) * 0.13, bTop + 0.07, bz + Math.sin(a) * 0.13);
+      bhattiGroup.add(cone);
+      flames.push({ cone, phase: rng() * 6 });
+    }
+
+    const tapela = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.27, 0.28, 28, 1, true), sootMat);
+    tapela.position.set(bx, bTop + 0.28, bz);
+    bhattiGroup.add(tapela);
+    const tapelaBottom = new THREE.Mesh(new THREE.CircleGeometry(0.27, 24), sootMat);
+    tapelaBottom.rotation.x = -Math.PI / 2;
+    tapelaBottom.position.set(bx, bTop + 0.14, bz);
+    bhattiGroup.add(tapelaBottom);
+
+    const tapelaLiquidMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.22 });
+    const tapelaLiquid = new THREE.Mesh(new THREE.CircleGeometry(0.29, 24), tapelaLiquidMat);
+    tapelaLiquid.rotation.x = -Math.PI / 2;
+    tapelaLiquid.position.set(bx, bTop + 0.36, bz);
+    bhattiGroup.add(tapelaLiquid);
+
+    // Milk can pouring milk
+    const milkCan = new THREE.Group();
+    milkCan.add(new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.12, 0.28, 16), steel));
+    const milkStream = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.024, 0.32, 10), std(0xf8fafc, 0.15));
+    milkStream.position.set(0.12, -0.14, 0);
+    milkStream.rotation.z = -0.35;
+    milkCan.add(milkStream);
+    milkCan.position.set(bx - 0.28, bTop + 0.78, bz);
+    bhattiGroup.add(milkCan);
+
+    // Sugar / Chai Patti spoon
+    const spiceSpoon = new THREE.Group();
+    const spHandle = new THREE.Mesh(new THREE.CylinderGeometry(0.01, 0.01, 0.34, 8), steel);
+    spHandle.rotation.z = 0.6;
+    spiceSpoon.add(spHandle);
+    const spBowl = new THREE.Mesh(new THREE.SphereGeometry(0.04, 10, 8), std(0x451a03, 0.8));
+    spBowl.position.set(0.1, -0.12, 0);
+    spiceSpoon.add(spBowl);
+    spiceSpoon.position.set(bx, bTop + 0.7, bz);
+    bhattiGroup.add(spiceSpoon);
+
+    // Stirring Ladle (Kadchhi)
+    const stirLadle = new THREE.Group();
+    const ldRod = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.48, 8), steel);
+    ldRod.position.y = 0.12;
+    stirLadle.add(ldRod);
+    const ldCup = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.04, 0.06, 14), steel);
+    ldCup.position.y = -0.12;
+    stirLadle.add(ldCup);
+    stirLadle.position.set(bx, bTop + 0.48, bz);
+    bhattiGroup.add(stirLadle);
+
+    // Strainer (Galni) + Chai Strain Stream into spare kettle beside tapela
+    const spareKettle = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.18, 0.26, 20), sootMat);
+    spareKettle.position.set(bx + 0.38, bTop + 0.13, bz + 0.15);
+    bhattiGroup.add(spareKettle);
+
+    const strainer = new THREE.Group();
+    const stRing = new THREE.Mesh(new THREE.TorusGeometry(0.1, 0.012, 8, 20), steel);
+    stRing.rotation.x = Math.PI / 2;
+    const stMesh = new THREE.Mesh(new THREE.ConeGeometry(0.09, 0.08, 16, 1, true), std(0x9ca3af, 0.7, { wireframe: true }));
+    stMesh.rotation.x = Math.PI;
+    stMesh.position.y = -0.04;
+    strainer.add(stRing, stMesh);
+    strainer.position.set(bx + 0.38, bTop + 0.38, bz + 0.15);
+    bhattiGroup.add(strainer);
+
+    const chaiStream = new THREE.Mesh(new THREE.CylinderGeometry(0.015, 0.02, 0.22, 10), std(0xb86a2a, 0.2));
+    chaiStream.position.set(bx + 0.38, bTop + 0.28, bz + 0.15);
+    bhattiGroup.add(chaiStream);
+
+    // Pouring stream from inside-stall Kettle to Counter Glass
+    const cupStream = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.015, 0.2, 8), std(0xc67835, 0.2));
+    cupStream.position.set(-0.1, TOP + 0.12, 0.72);
+    stall.add(cupStream);
+
+    scene.add(enableShadows(bhattiGroup));
+
+    const cMilk = new THREE.Color(0xf8fafc);
+    const cChai = new THREE.Color(0xb86a2a);
+    updaters.push((t) => {
+      flames.forEach((f) => {
+        f.cone.scale.y = 0.8 + Math.sin(t * 16 + f.phase) * 0.28;
+      });
+      const cycle = t % 16;
+      const pMilk = cycle < 3.5;
+      milkCan.visible = pMilk;
+      milkStream.visible = pMilk && cycle > 0.6 && cycle < 3.0;
+      if (pMilk) milkCan.rotation.z = -0.55 - Math.sin((cycle / 3.5) * Math.PI) * 0.35;
+
+      const pSpice = cycle >= 3.5 && cycle < 6.5;
+      spiceSpoon.visible = pSpice;
+      if (pSpice) {
+        const s = cycle - 3.5;
+        spiceSpoon.position.y = bTop + 0.66 + Math.sin(s * 5) * 0.08;
+        spiceSpoon.rotation.z = Math.sin(s * 4) * 0.35;
+      }
+
+      const pStir = cycle >= 6.5 && cycle < 9.5;
+      stirLadle.visible = pStir;
+      if (pStir) {
+        const a = (cycle - 6.5) * 5.2;
+        stirLadle.position.set(bx + Math.cos(a) * 0.14, bTop + 0.48, bz + Math.sin(a) * 0.14);
+      }
+
+      const brewRatio = Math.min(1, Math.max(0, (cycle - 3.8) / 4.5));
+      tapelaLiquidMat.color.lerpColors(cMilk, cChai, cycle < 1.0 ? 0 : brewRatio);
+      tapelaLiquid.position.y = bTop + 0.28 + (cycle < 3.5 ? (cycle / 3.5) * 0.1 : 0.1);
+
+      const pStrain = cycle >= 9.5 && cycle < 13.0;
+      strainer.visible = pStrain;
+      chaiStream.visible = pStrain;
+
+      const pPour = cycle >= 13.0;
+      cupStream.visible = pPour;
+      kettle.rotation.z = pPour ? -0.45 : 0;
+      kettle.position.set(pPour ? -0.32 : -0.45, pPour ? TOP + 0.12 : TOP, 0.62);
+    });
+  }
 
   // glasses tray, kulhads, biscuit jars, cash box
   const tray = new THREE.Mesh(new THREE.BoxGeometry(0.8, 0.03, 0.42), steel);
@@ -2441,7 +2679,7 @@ export function buildStallWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile
       lid.position.set(-0.78, 1.17, z);
       bike.add(can, lid);
     });
-    bike.position.set(-3.7, 0, 0.9);
+    bike.position.set(-4.6, 0, 1.3);
     bike.rotation.y = 0.9;
     bike.rotation.z = 0.06;
     scene.add(enableShadows(bike));
@@ -2452,19 +2690,263 @@ export function buildStallWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile
     { shirt: 0xf59e0b, pants: 0x334155, skin: 0xb9794a, apron: true, topi: true, gamchha: true, mustache: true, behavior: "vendor", glass: "L", phase: 0.4 },
     shared
   );
-  vendor.group.position.set(-0.6, F, -0.1);
+  vendor.group.position.set(-0.35, F, -0.1);
   scene.add(enableShadows(vendor.group));
 
+  const helper = createPerson(
+    { shirt: 0x16a34a, pants: 0x1f2937, skin: 0xc68642, apron: true, behavior: "vendor", phase: 1.8 },
+    shared
+  );
+  helper.group.position.set(-2.85, 0, -0.35);
+  scene.add(enableShadows(helper.group));
+
   const cust1 = createPerson({ shirt: 0x0284c7, pants: 0x1e293b, skin: 0xc68642, behavior: "sip", glass: "R", phase: 0 }, shared);
-  cust1.group.position.set(-0.95, 0, 1.45);
-  cust1.group.rotation.y = 2.65;
   const cust2 = createPerson({ shirt: 0xe5e7eb, pants: 0x334155, skin: 0xd99b72, hair: 0x2a2018, behavior: "sip", glass: "R", phase: 2.1 }, shared);
-  cust2.group.position.set(0.15, 0, 1.68);
-  cust2.group.rotation.y = -2.85;
   const cust3 = createPerson({ shirt: 0x9f1239, pants: 0x3f3f46, skin: 0xa86b3c, behavior: "sip", glass: "R", phase: 4.0, mustache: true }, shared);
-  cust3.group.position.set(1.0, 0, 1.55);
-  cust3.group.rotation.y = 3.5;
   [cust1, cust2, cust3].forEach((c) => scene.add(enableShadows(c.group)));
+
+  // Live Customer Lifecycle: Walk to stall -> Wait & get chai -> Walk to bench -> Sit & sip -> Stand & walk away
+  {
+    const slots = [
+      { person: cust1, offset: 0, spawn: [-3.4, 5.4], counter: [-0.4, 1.55], bench: [1.55, 2.18] },
+      { person: cust2, offset: 7, spawn: [0.4, 6.0], counter: [0.25, 1.6], bench: [1.95, 2.3] },
+      { person: cust3, offset: 14, spawn: [4.2, 5.2], counter: [0.9, 1.55], bench: [2.35, 2.42] }
+    ];
+    const lerp = (a, b, k) => a + (b - a) * k;
+    updaters.push((t) => {
+      helper.update(t);
+      slots.forEach(({ person, offset, spawn, counter, bench }) => {
+        const u = ((t + offset) % 21) / 21; // 21s cycle
+        const g = person.group;
+        if (u < 0.2) {
+          // Walk in to counter
+          const k = u / 0.2;
+          g.position.set(lerp(spawn[0], counter[0], k), 0, lerp(spawn[1], counter[1], k));
+          g.rotation.y = Math.atan2(counter[0] - spawn[0], counter[1] - spawn[1]);
+          person.setMode("walk", false, t);
+        } else if (u < 0.36) {
+          // Wait at counter & receive chai
+          g.position.set(counter[0], 0, counter[1]);
+          g.rotation.y = Math.PI;
+          const gotChai = u > 0.28;
+          person.setMode("wait", gotChai, t);
+        } else if (u < 0.48) {
+          // Walk from counter to bench with chai
+          const k = (u - 0.36) / 0.12;
+          g.position.set(lerp(counter[0], bench[0], k), 0, lerp(counter[1], bench[1], k));
+          g.rotation.y = Math.atan2(bench[0] - counter[0], bench[1] - counter[1]);
+          person.setMode("walk", true, t);
+        } else if (u < 0.82) {
+          // Sit on bench & sip chai
+          g.position.set(bench[0], -0.42, bench[1]);
+          g.rotation.y = Math.PI - 0.3;
+          person.setMode("sit", true, t);
+        } else {
+          // Stand up from bench & walk away
+          const k = (u - 0.82) / 0.18;
+          g.position.set(lerp(bench[0], spawn[0], k), 0, lerp(bench[1], spawn[1], k));
+          g.rotation.y = Math.atan2(spawn[0] - bench[0], spawn[1] - bench[1]);
+          person.setMode("walk", false, t);
+        }
+      });
+    });
+  }
+
+  /* ---------------- Extra Stalls (Cold Drink & Samosa) + Park Chowk ---------------- */
+  {
+    const makeMiniSign = (title, sub, bg, fg) =>
+      canvasTex(256, 96, (ctx, w, h) => {
+        ctx.fillStyle = bg;
+        ctx.fillRect(0, 0, w, h);
+        ctx.strokeStyle = fg;
+        ctx.lineWidth = 5;
+        ctx.strokeRect(5, 5, w - 10, h - 10);
+        ctx.fillStyle = fg;
+        ctx.font = "900 26px system-ui, sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillText(title, w / 2, 42);
+        ctx.font = "700 14px system-ui, sans-serif";
+        ctx.fillStyle = "#ffffff";
+        ctx.fillText(sub, w / 2, 72);
+      });
+
+    // 1) Cold Drink & Soda Stall
+    const coldStall = new THREE.Group();
+    const csBody = std(0x0369a1, 0.55);
+    const csTrim = std(0x0284c7, 0.4);
+    const csBase = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.95, 1.15), csBody);
+    csBase.position.y = 0.475;
+    coldStall.add(csBase);
+    const csTop = new THREE.Mesh(new THREE.BoxGeometry(2.8, 0.08, 1.3), std(0xe2e8f0, 0.35, { metalness: 0.4 }));
+    csTop.position.y = 0.99;
+    coldStall.add(csTop);
+    for (const px of [-1.2, 1.2]) {
+      for (const pz of [-0.5, 0.5]) {
+        const post = new THREE.Mesh(new THREE.BoxGeometry(0.1, 2.2, 0.1), csTrim);
+        post.position.set(px, 1.25, pz);
+        coldStall.add(post);
+      }
+    }
+    const csRoof = new THREE.Mesh(new THREE.BoxGeometry(3.0, 0.1, 1.6), csTrim);
+    csRoof.position.set(0, 2.4, 0.05);
+    csRoof.rotation.x = 0.12;
+    coldStall.add(csRoof);
+    const csSign = new THREE.Mesh(
+      new THREE.BoxGeometry(2.1, 0.55, 0.08),
+      new THREE.MeshStandardMaterial({ map: makeMiniSign("COOL SODA", "COLD DRINKS • LASSI", "#082f49", "#38bdf8"), roughness: 0.4 })
+    );
+    csSign.position.set(0, 2.75, 0.65);
+    coldStall.add(csSign);
+    // Glass fridge & colorful soda bottles
+    const fridge = new THREE.Mesh(new THREE.BoxGeometry(0.85, 1.1, 0.55), std(0xe0f2fe, 0.18, { transparent: true, opacity: 0.65 }));
+    fridge.position.set(-0.7, 1.56, -0.2);
+    coldStall.add(fridge);
+    const bottleCols = [0xef4444, 0x22c55e, 0xf97316, 0x3b82f6, 0xfacc15];
+    for (let b = 0; b < 5; b++) {
+      const bot = new THREE.Mesh(new THREE.CylinderGeometry(0.038, 0.042, 0.24, 10), std(bottleCols[b], 0.25));
+      bot.position.set(0.1 + b * 0.16, 1.15, 0.28);
+      coldStall.add(bot);
+    }
+    const csLight = new THREE.PointLight(0x38bdf8, 1.6, 5.5);
+    csLight.position.set(0, 2.15, 0.3);
+    coldStall.add(csLight);
+
+    const csVendor = createPerson({ shirt: 0x0ea5e9, pants: 0x1e293b, skin: 0xb9794a, topi: true, behavior: "vendor", glass: "L", phase: 1.2 }, shared);
+    csVendor.group.position.set(0.1, 0, -0.35);
+    coldStall.add(csVendor.group);
+    const csCust1 = createPerson({ shirt: 0xf43f5e, pants: 0x334155, skin: 0xd99b72, behavior: "sip", glass: "R", phase: 0.5 }, shared);
+    csCust1.group.position.set(-0.55, 0, 1.15);
+    csCust1.group.rotation.y = Math.PI - 0.2;
+    coldStall.add(csCust1.group);
+    const csCust2 = createPerson({ shirt: 0x22c55e, pants: 0x1f2937, skin: 0xc68642, behavior: "idle", phase: 2.0 }, shared);
+    csCust2.group.position.set(0.65, 0, 1.2);
+    csCust2.group.rotation.y = Math.PI + 0.25;
+    coldStall.add(csCust2.group);
+
+    coldStall.position.set(-5.8, 0, 2.2);
+    coldStall.rotation.y = 0.88;
+    scene.add(enableShadows(coldStall));
+    updaters.push((t) => {
+      csVendor.update(t);
+      csCust1.update(t);
+      csCust2.update(t);
+    });
+
+    // 2) Garam Samosa & Snacks Stall
+    const snackStall = new THREE.Group();
+    const ssBody = std(0x9a3412, 0.65);
+    const ssWood = std(0x78350f, 0.72);
+    const ssBase = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.95, 1.15), ssBody);
+    ssBase.position.y = 0.475;
+    snackStall.add(ssBase);
+    const ssTop = new THREE.Mesh(new THREE.BoxGeometry(2.8, 0.08, 1.3), ssWood);
+    ssTop.position.y = 0.99;
+    snackStall.add(ssTop);
+    for (const px of [-1.2, 1.2]) {
+      for (const pz of [-0.5, 0.5]) {
+        const post = new THREE.Mesh(new THREE.BoxGeometry(0.1, 2.2, 0.1), ssWood);
+        post.position.set(px, 1.25, pz);
+        snackStall.add(post);
+      }
+    }
+    const ssRoof = new THREE.Mesh(new THREE.BoxGeometry(3.0, 0.1, 1.6), std(0xd97706, 0.5));
+    ssRoof.position.set(0, 2.4, 0.05);
+    ssRoof.rotation.x = 0.12;
+    snackStall.add(ssRoof);
+    const ssSign = new THREE.Mesh(
+      new THREE.BoxGeometry(2.1, 0.55, 0.08),
+      new THREE.MeshStandardMaterial({ map: makeMiniSign("GARAM SAMOSA", "VADA PAV • KACHORI", "#431407", "#fbbf24"), roughness: 0.4 })
+    );
+    ssSign.position.set(0, 2.75, 0.65);
+    snackStall.add(ssSign);
+    // Glass display with samosas
+    const caseGlass = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.45, 0.5), std(0xffffff, 0.15, { transparent: true, opacity: 0.4 }));
+    caseGlass.position.set(0.45, 1.26, 0.25);
+    snackStall.add(caseGlass);
+    for (let s = 0; s < 5; s++) {
+      const sam = new THREE.Mesh(new THREE.ConeGeometry(0.08, 0.14, 3), std(0xd97706, 0.78));
+      sam.position.set(0.15 + s * 0.15, 1.12, 0.25);
+      snackStall.add(sam);
+    }
+    const ssLight = new THREE.PointLight(0xffb74d, 1.8, 5.5);
+    ssLight.position.set(0, 2.15, 0.3);
+    snackStall.add(ssLight);
+
+    const ssVendor = createPerson({ shirt: 0xfacc15, pants: 0x334155, skin: 0xa86b3c, apron: true, mustache: true, behavior: "vendor", phase: 2.3 }, shared);
+    ssVendor.group.position.set(-0.1, 0, -0.35);
+    snackStall.add(ssVendor.group);
+    const ssCust1 = createPerson({ shirt: 0x8b5cf6, pants: 0x1e293b, skin: 0xc68642, behavior: "idle", phase: 1.1 }, shared);
+    ssCust1.group.position.set(-0.45, 0, 1.15);
+    ssCust1.group.rotation.y = Math.PI - 0.15;
+    snackStall.add(ssCust1.group);
+    const ssCust2 = createPerson({ shirt: 0xf97316, pants: 0x27272a, skin: 0xd99b72, behavior: "idle", phase: 3.1 }, shared);
+    ssCust2.group.position.set(0.6, 0, 1.22);
+    ssCust2.group.rotation.y = Math.PI + 0.3;
+    snackStall.add(ssCust2.group);
+
+    snackStall.position.set(5.6, 0, -2.0);
+    snackStall.rotation.y = -0.92;
+    scene.add(enableShadows(snackStall));
+    updaters.push((t) => {
+      ssVendor.update(t);
+      ssCust1.update(t);
+      ssCust2.update(t);
+    });
+
+    // 3) Park Benches & Chowk Fountain (lawns removed)
+    const curbMat = std(0xd6d3d1, 0.85);
+    const gardenSpots = [
+      [-5.2, -5.6, 0.65],
+      [4.2, 6.2, -0.55],
+      [-5.8, 7.2, 0.45],
+      [7.2, 3.2, -1.1]
+    ];
+    gardenSpots.forEach(([gx, gz, rot]) => {
+      const pb = new THREE.Group();
+      const seat = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.07, 0.45), std(0x78350f, 0.7));
+      seat.position.y = 0.45;
+      const back = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.36, 0.06), std(0x78350f, 0.7));
+      back.position.set(0, 0.72, -0.2);
+      pb.add(seat, back);
+      for (const lx of [-0.62, 0.62]) {
+        const leg = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.45, 0.42), std(0x1f2937, 0.6));
+        leg.position.set(lx, 0.225, 0);
+        pb.add(leg);
+      }
+      pb.position.set(gx, 0, gz);
+      pb.rotation.y = rot;
+      scene.add(enableShadows(pb));
+    });
+
+    // Chowk Water Fountain
+    const ftn = new THREE.Group();
+    const basin = new THREE.Mesh(new THREE.CylinderGeometry(1.45, 1.6, 0.36, 28), curbMat);
+    basin.position.y = 0.18;
+    ftn.add(basin);
+    const water = new THREE.Mesh(
+      new THREE.CylinderGeometry(1.3, 1.3, 0.06, 28),
+      std(0x0ea5e9, 0.12, { metalness: 0.25, emissive: 0x0369a1, emissiveIntensity: 0.35 })
+    );
+    water.position.y = 0.35;
+    ftn.add(water);
+    const pillar = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.32, 0.95, 16), curbMat);
+    pillar.position.y = 0.65;
+    ftn.add(pillar);
+    const upperBowl = new THREE.Mesh(new THREE.CylinderGeometry(0.62, 0.28, 0.22, 20), curbMat);
+    upperBowl.position.y = 1.15;
+    ftn.add(upperBowl);
+    const jet = new THREE.Mesh(
+      new THREE.ConeGeometry(0.18, 0.55, 12),
+      std(0xe0f2fe, 0.15, { transparent: true, opacity: 0.72, emissive: 0x38bdf8, emissiveIntensity: 0.4 })
+    );
+    jet.position.y = 1.5;
+    ftn.add(jet);
+    ftn.position.set(-0.2, 0, -5.8);
+    scene.add(enableShadows(ftn));
+    updaters.push((t) => {
+      jet.scale.y = 0.88 + Math.sin(t * 6) * 0.16;
+    });
+  }
 
   // passers-by: plaza loop + sidewalk strollers
   const walkSpecs = [
@@ -2498,6 +2980,115 @@ export function buildStallWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile
     { obj: makeAuto(0x2563eb), r: 17.7, a: 5.4, dir: -1, speed: 2.9 }
   ];
   vehicles.forEach((v) => scene.add(v.obj));
+
+  // Straight-road traffic on the 4 outgoing city avenues
+  {
+    const aveVehicles = [
+      { obj: makeCar(0x3b82f6), axis: "z", lane: 1.8, pos: 35, dir: 1, speed: 6.5, min: 21, max: 95 },
+      { obj: makeAuto(0xf6c90e), axis: "z", lane: -1.8, pos: 75, dir: -1, speed: 5.5, min: 21, max: 95 },
+      { obj: makeCar(0xe5e7eb), axis: "z", lane: -1.8, pos: -38, dir: -1, speed: 6.8, min: -95, max: -21 },
+      { obj: makeAuto(0x16a34a), axis: "x", lane: 1.8, pos: 40, dir: 1, speed: 5.8, min: 21, max: 95 },
+      { obj: makeCar(0xef4444), axis: "x", lane: -1.8, pos: -45, dir: -1, speed: 6.2, min: -95, max: -21 }
+    ];
+    aveVehicles.forEach((av) => {
+      if (av.axis === "z") {
+        av.obj.rotation.y = av.dir > 0 ? -Math.PI / 2 : Math.PI / 2;
+      } else {
+        av.obj.rotation.y = av.dir > 0 ? 0 : Math.PI;
+      }
+      scene.add(av.obj);
+    });
+    updaters.push((_t, dt) => {
+      aveVehicles.forEach((av) => {
+        av.pos += av.dir * av.speed * dt;
+        if (av.pos > av.max) av.pos = av.min;
+        if (av.pos < av.min) av.pos = av.max;
+        if (av.axis === "z") av.obj.position.set(av.lane, 0, av.pos);
+        else av.obj.position.set(av.pos, 0, av.lane);
+      });
+    });
+  }
+
+  // Drive-in Customer: Drives car along avenue -> Parks beside plaza -> Walks to stall & drinks chai -> Drives away
+  {
+    const driveCar = makeCar(0x10b981);
+    scene.add(driveCar);
+    const driverCust = createPerson({ shirt: 0x0ea5e9, pants: 0x1e293b, skin: 0xc68642, glass: "R", phase: 1.4 }, shared);
+    scene.add(enableShadows(driverCust.group));
+    const lerp = (a, b, k) => a + (b - a) * k;
+    const ease = (k) => k * k * (3 - 2 * k);
+
+    updaters.push((t) => {
+      const u = (t % 48) / 48; // 48s relaxed cycle
+      if (u < 0.22) {
+        // Drive in slowly on South avenue toward circle
+        const k = ease(u / 0.22);
+        driveCar.position.set(-1.8, 0, lerp(52, 16.5, k));
+        driveCar.rotation.y = Math.PI / 2;
+        driverCust.group.visible = false;
+      } else if (u < 0.30) {
+        // Smoothly slow down & park beside plaza
+        const k = ease((u - 0.22) / 0.08);
+        driveCar.position.set(lerp(-1.8, 3.8, k), 0, lerp(16.5, 11.4, k));
+        driveCar.rotation.y = lerp(Math.PI / 2, 0.2, k);
+        driverCust.group.visible = false;
+      } else if (u < 0.35) {
+        // Calmly step out & stand beside car door
+        driveCar.position.set(3.8, 0, 11.4);
+        driveCar.rotation.y = 0.2;
+        driverCust.group.visible = true;
+        driverCust.group.position.set(3.8, 0, 10.5);
+        driverCust.group.rotation.y = Math.PI;
+        driverCust.setMode("wait", false, t);
+      } else if (u < 0.46) {
+        // Walk calmly to chai stall
+        driveCar.position.set(3.8, 0, 11.4);
+        driveCar.rotation.y = 0.2;
+        const k = (u - 0.35) / 0.11;
+        driverCust.group.visible = true;
+        driverCust.group.position.set(lerp(3.8, 0.85, k), 0, lerp(10.5, 1.85, k));
+        driverCust.group.rotation.y = Math.atan2(0.85 - 3.8, 1.85 - 10.5);
+        driverCust.setMode("walk", false, t);
+      } else if (u < 0.74) {
+        // Relaxedly drink chai at the stall
+        driveCar.position.set(3.8, 0, 11.4);
+        driveCar.rotation.y = 0.2;
+        driverCust.group.visible = true;
+        driverCust.group.position.set(0.85, 0, 1.85);
+        driverCust.group.rotation.y = Math.PI;
+        driverCust.setMode("wait", u > 0.52, t);
+      } else if (u < 0.84) {
+        // Walk calmly back to parked car
+        driveCar.position.set(3.8, 0, 11.4);
+        driveCar.rotation.y = 0.2;
+        const k = (u - 0.74) / 0.1;
+        driverCust.group.visible = true;
+        driverCust.group.position.set(lerp(0.85, 3.8, k), 0, lerp(1.85, 10.5, k));
+        driverCust.group.rotation.y = Math.atan2(3.8 - 0.85, 10.5 - 1.85);
+        driverCust.setMode("walk", false, t);
+      } else if (u < 0.87) {
+        // Brief pause before getting into car
+        driveCar.position.set(3.8, 0, 11.4);
+        driveCar.rotation.y = 0.2;
+        driverCust.group.visible = true;
+        driverCust.group.position.set(3.8, 0, 10.5);
+        driverCust.group.rotation.y = 0;
+        driverCust.setMode("wait", false, t);
+      } else if (u < 0.92) {
+        // Pull out gently from parking onto South avenue
+        const k = ease((u - 0.87) / 0.05);
+        driveCar.position.set(lerp(3.8, 1.8, k), 0, lerp(11.4, 16.5, k));
+        driveCar.rotation.y = lerp(0.2, -Math.PI / 2, k);
+        driverCust.group.visible = false;
+      } else {
+        // Drive away smoothly along South avenue
+        const k = ease((u - 0.92) / 0.08);
+        driveCar.position.set(1.8, 0, lerp(16.5, 56, k));
+        driveCar.rotation.y = -Math.PI / 2;
+        driverCust.group.visible = false;
+      }
+    });
+  }
 
   /* ---------------- Birds ---------------- */
   const birds = [];
@@ -2545,9 +3136,6 @@ export function buildStallWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile
     updaters.forEach((u) => u(t, dt));
 
     vendor.update(t);
-    cust1.update(t);
-    cust2.update(t);
-    cust3.update(t);
 
     walkers.forEach((w) => {
       w.a += w.dir * dt * (0.62 / w.r);
@@ -2800,10 +3388,12 @@ export default function TeaStallScene3D({
     const signCanvas = document.createElement("canvas");
     signCanvas.width = 768;
     signCanvas.height = 192;
-    drawSignboardCanvas(signCanvas, P.vendorName, P.officeName);
     const signTex = new THREE.CanvasTexture(signCanvas);
     signTex.colorSpace = THREE.SRGBColorSpace;
     signTex.anisotropy = aniso;
+    drawSignboardCanvas(signCanvas, P.vendorName, P.officeName, () => {
+      signTex.needsUpdate = true;
+    });
     signboardCanvasRef.current = signCanvas;
     signboardTexRef.current = signTex;
 
