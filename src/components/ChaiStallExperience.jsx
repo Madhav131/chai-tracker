@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { Maximize2 } from "lucide-react";
 import TeaStallScene3D from "./TeaStallScene3D";
+import ChaiModel3D from "./ChaiModel3D";
 
 /**
  * Inline card: 3D city tea stall preview + daily Morning / Afternoon entry below.
@@ -147,6 +148,8 @@ export default function ChaiStallExperience({
   return (
     <div className="space-y-3 no-print">
       <TeaStallScene3D key="inline" {...sceneProps} compact onOpenFull={() => setFull(true)} />
+
+      <ChaiModel3D cups={todayMorning + todayAfternoon} />
 
       <div className="rounded-3xl bg-gradient-to-br from-stone-950 via-amber-950 to-stone-900 border border-amber-700/40 p-4 sm:p-5 text-white shadow-xl">
         <div className="flex items-center justify-between gap-3 mb-3">

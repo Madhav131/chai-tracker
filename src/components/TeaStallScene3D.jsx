@@ -2,7 +2,11 @@ import React, { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import * as BufferGeometryUtils from "three/examples/jsm/utils/BufferGeometryUtils.js";
-import { Camera, Coffee, Edit3, Eye, Maximize2, Minimize2, Pause, Phone, Play, RotateCcw } from "lucide-react";
+import { EffectComposer } from "three/examples/jsm/postprocessing/EffectComposer.js";
+import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
+import { ShaderPass } from "three/examples/jsm/postprocessing/ShaderPass.js";
+import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
+import { Camera, CloudRain, Coffee, Edit3, Eye, Maximize2, Minimize2, Moon, Pause, Phone, Play, RotateCcw, Sun, Sunset, Volume2, VolumeX } from "lucide-react";
 
 /**
  * Indian Chai Tapri - realistic procedural 3D scene.
@@ -12,10 +16,10 @@ import { Camera, Coffee, Edit3, Eye, Maximize2, Minimize2, Pause, Phone, Play, R
 
 /* Look & feel knobs */
 const LOOK = {
-  exposure: 0.95,
-  envIntensity: 0.65,
-  sun: 3.6,
-  fog: 0.0105
+  exposure: 0.86,
+  envIntensity: 0.58,
+  sun: 3.0,
+  fog: 0.0102
 };
 
 const TAU = Math.PI * 2;
@@ -27,13 +31,42 @@ const TAU = Math.PI * 2;
 function isWebGLAvailable() {
   try {
     const canvas = document.createElement("canvas");
-    const opts = { failIfMajorPerformanceCaveat: false };
-    return Boolean(
-      canvas.getContext("webgl2", opts) || canvas.getContext("webgl", opts) || canvas.getContext("experimental-webgl", opts)
-    );
+    const opts = { failIfMajorPerformanceCaveat: false, preserveDrawingBuffer: false };
+    const gl =
+      canvas.getContext("webgl2", opts) ||
+      canvas.getContext("webgl", opts) ||
+      canvas.getContext("experimental-webgl", opts);
+    if (!gl) return false;
+    // Release the temporary probe context immediately so we never exhaust GPU context slots
+    gl.getExtension("WEBGL_lose_context")?.loseContext();
+    return true;
   } catch {
     return false;
   }
+}
+
+function createResilientRenderer() {
+  const attempts = [
+    { antialias: true, powerPreference: "high-performance", failIfMajorPerformanceCaveat: false },
+    { antialias: true, powerPreference: "default", failIfMajorPerformanceCaveat: false },
+    { antialias: false, powerPreference: "low-power", failIfMajorPerformanceCaveat: false }
+  ];
+  for (const opts of attempts) {
+    try {
+      return new THREE.WebGLRenderer(opts);
+    } catch {
+      /* try next fallback */
+    }
+  }
+  // Final fallback: bind an explicit WebGL2 / WebGL1 / experimental-webgl context
+  const canvas = document.createElement("canvas");
+  const ctxOpts = { failIfMajorPerformanceCaveat: false, antialias: false, alpha: false };
+  const gl =
+    canvas.getContext("webgl2", ctxOpts) ||
+    canvas.getContext("webgl", ctxOpts) ||
+    canvas.getContext("experimental-webgl", ctxOpts);
+  if (!gl) throw new Error("No WebGL context available");
+  return new THREE.WebGLRenderer({ canvas, context: gl, failIfMajorPerformanceCaveat: false });
 }
 
 const std = (color, roughness = 0.7, extra = {}) =>
@@ -76,6 +109,591 @@ function tiled(tex, rx, ry) {
   t.repeat.set(rx, ry);
   t.needsUpdate = true;
   return t;
+}
+
+/** clone a full PBR texture bundle with synchronized repeat */
+function tiledPBR(pbr, rx, ry) {
+  const out = {};
+  if (pbr.map) out.map = tiled(pbr.map, rx, ry);
+  if (pbr.normalMap) out.normalMap = tiled(pbr.normalMap, rx, ry);
+  if (pbr.roughnessMap) out.roughnessMap = tiled(pbr.roughnessMap, rx, ry);
+  if (pbr.metalnessMap) out.metalnessMap = tiled(pbr.metalnessMap, rx, ry);
+  return out;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Procedural PBR Texture Engine (seamless fBM, Sobel normal, ORM)    */
+/* ------------------------------------------------------------------ */
+
+const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
+
+function hash2Periodic(ix, iy, period, seed) {
+  const px = ((ix % period) + period) % period;
+  const py = ((iy % period) + period) % period;
+  let h = (px * 374761393 + py * 668265263 + seed * 1442695041) | 0;
+  h = (h ^ (h >>> 13)) * 1274126177;
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+
+function valueNoisePeriodic(u, v, period, seed) {
+  const x = u * period;
+  const y = v * period;
+  const ix = Math.floor(x);
+  const iy = Math.floor(y);
+  const fx = x - ix;
+  const fy = y - iy;
+  const sx = fx * fx * (3 - 2 * fx);
+  const sy = fy * fy * (3 - 2 * fy);
+  const n00 = hash2Periodic(ix, iy, period, seed);
+  const n10 = hash2Periodic(ix + 1, iy, period, seed);
+  const n01 = hash2Periodic(ix, iy + 1, period, seed);
+  const n11 = hash2Periodic(ix + 1, iy + 1, period, seed);
+  const nx0 = n00 + (n10 - n00) * sx;
+  const nx1 = n01 + (n11 - n01) * sx;
+  return nx0 + (nx1 - nx0) * sy;
+}
+
+function fbmPeriodic(u, v, basePeriod = 4, octaves = 4, seed = 1) {
+  let sum = 0;
+  let amp = 0.5;
+  let norm = 0;
+  let p = basePeriod;
+  for (let i = 0; i < octaves; i++) {
+    sum += valueNoisePeriodic(u, v, p, seed + i * 31) * amp;
+    norm += amp;
+    amp *= 0.5;
+    p *= 2;
+  }
+  return sum / norm;
+}
+
+/** Generate seamless tangent-space normal map from a Float32 height buffer via Sobel 3x3 */
+function heightToNormalTex(height, size, strength = 2.0, aniso = 1) {
+  const data = new Uint8Array(size * size * 4);
+  const at = (x, y) => height[((y + size) % size) * size + ((x + size) % size)];
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const tl = at(x - 1, y - 1);
+      const t = at(x, y - 1);
+      const tr = at(x + 1, y - 1);
+      const l = at(x - 1, y);
+      const r = at(x + 1, y);
+      const bl = at(x - 1, y + 1);
+      const b = at(x, y + 1);
+      const br = at(x + 1, y + 1);
+      const dx = (tr + 2 * r + br - (tl + 2 * l + bl)) * strength;
+      const dy = (bl + 2 * b + br - (tl + 2 * t + tr)) * strength;
+      const dz = 1.0;
+      const invLen = 1.0 / Math.sqrt(dx * dx + dy * dy + dz * dz);
+      const i = (y * size + x) * 4;
+      data[i] = Math.round((-dx * invLen * 0.5 + 0.5) * 255);
+      data[i + 1] = Math.round((dy * invLen * 0.5 + 0.5) * 255);
+      data[i + 2] = Math.round((dz * invLen * 0.5 + 0.5) * 255);
+      data[i + 3] = 255;
+    }
+  }
+  const tex = new THREE.DataTexture(data, size, size, THREE.RGBAFormat);
+  tex.colorSpace = THREE.NoColorSpace;
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.generateMipmaps = true;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.anisotropy = aniso;
+  tex.flipY = false;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/** Generate seamless linear scalar DataTexture (roughnessMap / metalnessMap) */
+function scalarDataTex(buf, size, aniso = 1) {
+  const data = new Uint8Array(size * size * 4);
+  for (let idx = 0; idx < size * size; idx++) {
+    const v = Math.max(0, Math.min(255, Math.round(buf[idx] * 255)));
+    const i = idx * 4;
+    data[i] = v;
+    data[i + 1] = v;
+    data[i + 2] = v;
+    data[i + 3] = 255;
+  }
+  const tex = new THREE.DataTexture(data, size, size, THREE.RGBAFormat);
+  tex.colorSpace = THREE.NoColorSpace;
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.generateMipmaps = true;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.anisotropy = aniso;
+  tex.flipY = false;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/** Extract height luminance from a CanvasTexture to derive a paired normalMap */
+function normalFromCanvasTex(canvasTexObj, strength = 2.0, aniso = 1) {
+  const img = canvasTexObj.image;
+  const size = Math.min(256, img.width || 256);
+  const c = document.createElement("canvas");
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext("2d");
+  ctx.drawImage(img, 0, 0, size, size);
+  const px = ctx.getImageData(0, 0, size, size).data;
+  const h = new Float32Array(size * size);
+  for (let i = 0; i < size * size; i++) {
+    const p = i * 4;
+    h[i] = (px[p] * 0.299 + px[p + 1] * 0.587 + px[p + 2] * 0.114) / 255;
+  }
+  return heightToNormalTex(h, size, strength, aniso);
+}
+
+/** Forge full PBR texture bundle for weathered planks & timber */
+function makeWoodPBR(rng, base = [128, 82, 46], aniso = 1) {
+  const size = 256;
+  const map = woodTexture(rng, base, aniso);
+  const height = new Float32Array(size * size);
+  const rough = new Float32Array(size * size);
+  const planks = 6;
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    const pf = (v * planks) % 1;
+    const seam = pf < 0.03 || pf > 0.97;
+    const bevel = Math.min(pf, 1 - pf) * 14;
+    const plankEdge = clamp01(bevel);
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const fiber = fbmPeriodic(u, v * 6, 4, 3, 17);
+      const streak = Math.sin((v * 24 + fiber * 1.4) * TAU) * 0.5 + 0.5;
+      const idx = y * size + x;
+      if (seam) {
+        height[idx] = 0.05;
+        rough[idx] = 0.96;
+      } else {
+        height[idx] = 0.35 + plankEdge * 0.35 + streak * 0.14 + fiber * 0.16;
+        rough[idx] = 0.58 + (1 - streak) * 0.18 + (1 - plankEdge) * 0.14 + fiber * 0.08;
+      }
+    }
+  }
+  return {
+    map,
+    normalMap: heightToNormalTex(height, size, 2.8, aniso),
+    roughnessMap: scalarDataTex(rough, size, aniso)
+  };
+}
+
+/** Forge full PBR bundle for brick + peeling lime-wash plaster wall */
+function makeWallPBR(rng, paint = [226, 200, 146], aniso = 1) {
+  const size = 256;
+  const map = wallTexture(rng, paint, aniso);
+  const height = new Float32Array(size * size);
+  const rough = new Float32Array(size * size);
+  const rows = 12;
+  const cols = 5;
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    const rf = v * rows;
+    const ri = Math.floor(rf);
+    const rv = rf - ri;
+    const off = (ri % 2) * 0.5;
+    const damp = clamp01((v - 0.58) / 0.42);
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const cf = u * cols + off;
+      const cu = cf - Math.floor(cf);
+      const mortar = rv < 0.07 || rv > 0.93 || cu < 0.04 || cu > 0.96;
+      const plasterGrain = fbmPeriodic(u, v, 8, 4, 43);
+      const peelMask = damp * fbmPeriodic(u, v, 5, 3, 71);
+      const isPeeling = peelMask > 0.42;
+      const idx = y * size + x;
+      if (isPeeling) {
+        height[idx] = mortar ? 0.12 : 0.45 + plasterGrain * 0.12;
+        rough[idx] = mortar ? 0.96 : 0.88 - damp * 0.1;
+      } else {
+        height[idx] = 0.78 + plasterGrain * 0.22;
+        rough[idx] = 0.86 + plasterGrain * 0.1 - damp * 0.18;
+      }
+    }
+  }
+  return {
+    map,
+    normalMap: heightToNormalTex(height, size, 3.2, aniso),
+    roughnessMap: scalarDataTex(rough, size, aniso)
+  };
+}
+
+/** Forge full PBR bundle for corrugated galvanized steel with realistic dielectric rust */
+function makeRustRoofPBR(rng, aniso = 1) {
+  const size = 256;
+  const map = rustMetalTexture(rng, aniso);
+  const height = new Float32Array(size * size);
+  const rough = new Float32Array(size * size);
+  const metalness = new Float32Array(size * size);
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const spangle = fbmPeriodic(u, v, 16, 3, 99);
+      const rustField = fbmPeriodic(u * 2, v, 6, 4, 127) + Math.sin(u * 28) * 0.08 * v;
+      const rust = clamp01((rustField - 0.5) * 3.8);
+      const idx = y * size + x;
+      height[idx] = 0.5 + spangle * 0.2 + rust * 0.3;
+      rough[idx] = 0.32 + spangle * 0.16 + rust * 0.54;
+      metalness[idx] = 0.9 * (1 - rust * 0.92);
+    }
+  }
+  return {
+    map,
+    normalMap: heightToNormalTex(height, size, 2.4, aniso),
+    roughnessMap: scalarDataTex(rough, size, aniso),
+    metalnessMap: scalarDataTex(metalness, size, aniso)
+  };
+}
+
+/** Forge full PBR bundle for cracked asphalt with aggregate & tire-wear tracks */
+function makeAsphaltPBR(rng, aniso = 1) {
+  const size = 256;
+  const map = asphaltTexture(rng, aniso);
+  const height = new Float32Array(size * size);
+  const rough = new Float32Array(size * size);
+  // Clean asphalt normal + subtle tire-wear roughness (no cracks/oil spots)
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    const track = Math.exp(-Math.pow((v - 0.3) * 7, 2)) + Math.exp(-Math.pow((v - 0.72) * 7, 2));
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const agg = fbmPeriodic(u, v, 24, 3, 211);
+      const grit = hash2Periodic(x, y, size, 233);
+      const idx = y * size + x;
+      height[idx] = 0.48 + agg * 0.32 + grit * 0.1;
+      rough[idx] = clamp01(0.88 - track * 0.14 - (agg - 0.5) * 0.12);
+    }
+  }
+  return {
+    map,
+    normalMap: heightToNormalTex(height, size, 3.0, aniso),
+    roughnessMap: scalarDataTex(rough, size, aniso)
+  };
+}
+
+/** Forge full PBR bundle for beveled concrete footpath slabs */
+function makeFootpathPBR(rng, aniso = 1) {
+  const size = 256;
+  const map = footpathTexture(rng, aniso);
+  const height = new Float32Array(size * size);
+  const rough = new Float32Array(size * size);
+  const n = 4;
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    const fv = (v * n) % 1;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const fu = (u * n) % 1;
+      const edgeDist = Math.min(fu, 1 - fu, fv, 1 - fv);
+      const joint = edgeDist < 0.02;
+      const bevel = clamp01(edgeDist * 18);
+      const grit = fbmPeriodic(u, v, 16, 3, 307);
+      const stain = fbmPeriodic(u, v, 4, 3, 313);
+      const idx = y * size + x;
+      if (joint) {
+        height[idx] = 0.08;
+        rough[idx] = 0.98;
+      } else {
+        height[idx] = 0.42 + bevel * 0.3 + grit * 0.22;
+        rough[idx] = clamp01(0.84 + grit * 0.1 - clamp01((stain - 0.58) * 3) * 0.26);
+      }
+    }
+  }
+  return {
+    map,
+    normalMap: heightToNormalTex(height, size, 2.9, aniso),
+    roughnessMap: scalarDataTex(rough, size, aniso)
+  };
+}
+
+/** Forge ripstop woven HDPE blue tarpaulin PBR bundle */
+function makeTarpPBR(rng, aniso = 1) {
+  const size = 256;
+  const map = tarpTexture(rng, aniso);
+  const height = new Float32Array(size * size);
+  const rough = new Float32Array(size * size);
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const weaveX = Math.sin(u * 128 * TAU) * 0.5 + 0.5;
+      const weaveY = Math.sin(v * 128 * TAU) * 0.5 + 0.5;
+      const ripstop = x % 32 === 0 || y % 32 === 0 ? 0.18 : 0;
+      const fold = fbmPeriodic(u, v, 4, 3, 401);
+      const idx = y * size + x;
+      height[idx] = 0.35 + (weaveX * 0.18 + weaveY * 0.18) + ripstop + fold * 0.25;
+      rough[idx] = clamp01(0.32 + fold * 0.24 + (1 - weaveX * weaveY) * 0.1);
+    }
+  }
+  return {
+    map,
+    normalMap: heightToNormalTex(height, size, 2.2, aniso),
+    roughnessMap: scalarDataTex(rough, size, aniso)
+  };
+}
+
+/** Forge brushed stainless steel / aluminum micro-grain PBR maps */
+function makeBrushedMetalPBR(roughMin = 0.22, roughMax = 0.44, aniso = 1) {
+  const size = 128;
+  const height = new Float32Array(size * size);
+  const rough = new Float32Array(size * size);
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    const rowVar = hash2Periodic(0, y, size, 503);
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const brush = fbmPeriodic(u * 0.5, v * 12, 4, 2, 509);
+      const h = rowVar * 0.45 + brush * 0.55;
+      const idx = y * size + x;
+      height[idx] = h;
+      rough[idx] = roughMin + h * (roughMax - roughMin);
+    }
+  }
+  return {
+    normalMap: heightToNormalTex(height, size, 0.85, aniso),
+    roughnessMap: scalarDataTex(rough, size, aniso)
+  };
+}
+
+/** Forge hand-thrown terracotta clay PBR bundle (kulhad, matka, diya) */
+function makeTerracottaPBR(base = [178, 86, 43], dampBottom = false, aniso = 1) {
+  const size = 128;
+  const height = new Float32Array(size * size);
+  const rough = new Float32Array(size * size);
+  const map = canvasTex(
+    size,
+    size,
+    (ctx, w, h) => {
+      for (let y = 0; y < h; y++) {
+        const v = y / h;
+        const damp = dampBottom ? clamp01((v - 0.55) / 0.45) : 0;
+        const groove = Math.sin(v * 38 * TAU) * 0.5 + 0.5;
+        const rowK = 0.9 + groove * 0.14 - damp * 0.28;
+        ctx.fillStyle = rgbk(base, rowK);
+        ctx.fillRect(0, y, w, 1);
+      }
+      const rng = makeRng(dampBottom ? 611 : 601);
+      speckle(ctx, w, h, rng, 1200, "60,28,12", 0.05, 0.2, 1.5);
+      speckle(ctx, w, h, rng, 350, "235,195,155", 0.03, 0.1, 1.2);
+    },
+    { aniso }
+  );
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    const damp = dampBottom ? clamp01((v - 0.55) / 0.45) : 0;
+    const wheelGroove = Math.sin(v * 38 * TAU) * 0.5 + 0.5;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const pore = fbmPeriodic(u, v, 16, 2, 617);
+      const idx = y * size + x;
+      height[idx] = wheelGroove * 0.45 + pore * 0.55;
+      rough[idx] = clamp01(0.84 + pore * 0.12 - damp * 0.22);
+    }
+  }
+  return {
+    map,
+    normalMap: heightToNormalTex(height, size, 1.6, aniso),
+    roughnessMap: scalarDataTex(rough, size, aniso)
+  };
+}
+
+/** Forge woven cotton fabric PBR normal + roughness maps */
+function makeFabricMaps(freq = 32, aniso = 1) {
+  const size = 128;
+  const height = new Float32Array(size * size);
+  const rough = new Float32Array(size * size);
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const warp = Math.sin(u * freq * TAU) * 0.5 + 0.5;
+      const weft = Math.sin(v * freq * TAU) * 0.5 + 0.5;
+      const weave = (x + y) % 2 === 0 ? warp * 0.7 + weft * 0.3 : weft * 0.7 + warp * 0.3;
+      const idx = y * size + x;
+      height[idx] = weave;
+      rough[idx] = 0.78 + (1 - weave) * 0.18;
+    }
+  }
+  return {
+    normalMap: heightToNormalTex(height, size, 1.4, aniso),
+    roughnessMap: scalarDataTex(rough, size, aniso)
+  };
+}
+
+/** Forge corrugated metal shop shutter PBR maps */
+function makeShutterNormal(aniso = 1) {
+  const size = 128;
+  const height = new Float32Array(size * size);
+  const rough = new Float32Array(size * size);
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    const slat = Math.sin(v * 22 * TAU) * 0.5 + 0.5;
+    const grime = clamp01((v - 0.6) / 0.4);
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const n = fbmPeriodic(u, v, 8, 2, 701);
+      const idx = y * size + x;
+      height[idx] = slat * 0.75 + n * 0.25;
+      rough[idx] = clamp01(0.45 + (1 - slat) * 0.2 + grime * 0.28 + n * 0.1);
+    }
+  }
+  return {
+    normalMap: heightToNormalTex(height, size, 2.8, aniso),
+    roughnessMap: scalarDataTex(rough, size, aniso)
+  };
+}
+
+/** Forge masala chai liquid surface with creamy foam swirls & spice specks */
+function makeChaiLiquidTex() {
+  return canvasTex(256, 256, (ctx, w, h) => {
+    const g = ctx.createRadialGradient(w / 2, h / 2, 8, w / 2, h / 2, w / 2);
+    g.addColorStop(0, "#d4863c");
+    g.addColorStop(0.55, "#b36222");
+    g.addColorStop(0.9, "#8a4212");
+    g.addColorStop(1, "#662d0a");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, w, h);
+    const rng = makeRng(809);
+    for (let i = 0; i < 36; i++) {
+      const a = rng() * TAU;
+      const d = 16 + rng() * 92;
+      ctx.fillStyle = `rgba(255,232,196,${0.08 + rng() * 0.14})`;
+      ctx.beginPath();
+      ctx.arc(w / 2 + Math.cos(a) * d, h / 2 + Math.sin(a) * d, 4 + rng() * 12, 0, TAU);
+      ctx.fill();
+    }
+    for (let i = 0; i < 65; i++) {
+      const a = rng() * TAU;
+      const d = rng() * 110;
+      ctx.fillStyle = "rgba(58,24,6,0.45)";
+      ctx.beginPath();
+      ctx.arc(w / 2 + Math.cos(a) * d, h / 2 + Math.sin(a) * d, 0.8 + rng() * 1.4, 0, TAU);
+      ctx.fill();
+    }
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/*  Cinematic Color Science Post-Processing Shader (ACES + Vignette)   */
+/* ------------------------------------------------------------------ */
+const CINEMATIC_GRADE_SHADER = {
+  uniforms: {
+    tDiffuse: { value: null },
+    uWarmth: { value: 0.035 },
+    uShadowCool: { value: 0.025 },
+    uContrast: { value: 1.04 },
+    uSaturation: { value: 1.07 },
+    uVignette: { value: 0.22 }
+  },
+  vertexShader: `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: `
+    uniform sampler2D tDiffuse;
+    uniform float uWarmth;
+    uniform float uShadowCool;
+    uniform float uContrast;
+    uniform float uSaturation;
+    uniform float uVignette;
+    varying vec2 vUv;
+    void main() {
+      vec4 tex = texture2D(tDiffuse, vUv);
+      vec3 c = tex.rgb;
+      float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
+      // Subtle split-toning: cool shadows, warm golden-hour highlights
+      vec3 shadowTint = vec3(1.0 - uShadowCool * 0.6, 1.0 - uShadowCool * 0.15, 1.0 + uShadowCool);
+      vec3 highTint = vec3(1.0 + uWarmth, 1.0 + uWarmth * 0.35, 1.0 - uWarmth * 0.55);
+      c *= mix(shadowTint, highTint, smoothstep(0.15, 0.85, lum));
+      // Gentle filmic contrast
+      c = (c - 0.5) * uContrast + 0.5;
+      // Natural vibrance / saturation balance
+      float newLum = dot(c, vec3(0.2126, 0.7152, 0.0722));
+      c = mix(vec3(newLum), c, uSaturation);
+      // Soft cinema vignette
+      vec2 d = vUv - 0.5;
+      float vig = 1.0 - dot(d, d) * uVignette * 2.1;
+      c *= clamp(vig, 0.72, 1.0);
+      gl_FragColor = vec4(max(c, 0.0), tex.a);
+    }
+  `
+};
+
+/** Forge vertical-fissured tree bark PBR bundle */
+function makeBarkPBR(aniso = 1) {
+  const size = 128;
+  const height = new Float32Array(size * size);
+  const rough = new Float32Array(size * size);
+  const map = canvasTex(
+    size,
+    size,
+    (ctx, w, h) => {
+      ctx.fillStyle = "#4d3826";
+      ctx.fillRect(0, 0, w, h);
+      const rng = makeRng(1103);
+      for (let x = 0; x < w; x += 2) {
+        const k = 0.65 + fbmPeriodic(x / w, 0.2, 8, 3, 1109) * 0.6;
+        ctx.fillStyle = rgbk([77, 56, 38], k);
+        ctx.fillRect(x, 0, 2, h);
+      }
+      for (let i = 0; i < 40; i++) {
+        ctx.fillStyle = `rgba(22,14,8,${0.25 + rng() * 0.3})`;
+        ctx.fillRect(rng() * w, rng() * h, 1 + rng() * 3, 12 + rng() * 36);
+      }
+      speckle(ctx, w, h, rng, 350, "105,112,72", 0.04, 0.14, 1.8);
+    },
+    { aniso }
+  );
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const ridge = fbmPeriodic(u * 4, v * 0.5, 6, 3, 1117);
+      const idx = y * size + x;
+      height[idx] = ridge;
+      rough[idx] = 0.84 + (1 - ridge) * 0.14;
+    }
+  }
+  return {
+    map,
+    normalMap: heightToNormalTex(height, size, 2.6, aniso),
+    roughnessMap: scalarDataTex(rough, size, aniso)
+  };
+}
+
+/** Forge glazed ceramic tile normal + roughness for counter front */
+function makeCounterTileMaps(aniso = 1) {
+  const size = 256;
+  const height = new Float32Array(size * size);
+  const rough = new Float32Array(size * size);
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    const ty = (v * 4) % 1;
+    const grime = clamp01((v - 0.55) / 0.45);
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const tx = (u * 8) % 1;
+      const grout = ty < 0.04 || ty > 0.96 || tx < 0.025 || tx > 0.975;
+      const n = fbmPeriodic(u, v, 8, 2, 907);
+      const idx = y * size + x;
+      if (grout) {
+        height[idx] = 0.12;
+        rough[idx] = 0.94;
+      } else {
+        height[idx] = 0.72 + n * 0.18;
+        rough[idx] = clamp01(0.32 + grime * 0.42 + n * 0.12);
+      }
+    }
+  }
+  return {
+    normalMap: heightToNormalTex(height, size, 2.2, aniso),
+    roughnessMap: scalarDataTex(rough, size, aniso)
+  };
 }
 
 function speckle(ctx, w, h, rng, n, rgb, a0, a1, sz = 2) {
@@ -324,37 +942,10 @@ function asphaltTexture(rng, aniso = 1) {
     512,
     512,
     (ctx, w, h) => {
-      ctx.fillStyle = "#3b3b3f";
+      ctx.fillStyle = "#3f4146";
       ctx.fillRect(0, 0, w, h);
-      speckle(ctx, w, h, rng, 9000, "170,170,170", 0.03, 0.16, 1.6);
-      speckle(ctx, w, h, rng, 6000, "0,0,0", 0.06, 0.25, 1.8);
-      for (let i = 0; i < 5; i++) {
-        ctx.fillStyle = `rgba(${rng() < 0.5 ? "20,20,24" : "90,90,92"},0.22)`;
-        ctx.fillRect(rng() * w, rng() * h, 60 + rng() * 110, 30 + rng() * 70);
-      }
-      for (let i = 0; i < 6; i++) {
-        ctx.strokeStyle = "rgba(8,8,10,0.6)";
-        ctx.lineWidth = 1 + rng() * 1.4;
-        ctx.beginPath();
-        let x = rng() * w;
-        let y = rng() * h;
-        ctx.moveTo(x, y);
-        for (let k = 0; k < 9; k++) {
-          x += (rng() - 0.3) * 40;
-          y += (rng() - 0.5) * 40;
-          ctx.lineTo(x, y);
-        }
-        ctx.stroke();
-      }
-      for (let i = 0; i < 4; i++) {
-        const cx = rng() * w;
-        const cy = rng() * h;
-        const g = ctx.createRadialGradient(cx, cy, 1, cx, cy, 30);
-        g.addColorStop(0, "rgba(0,0,0,0.4)");
-        g.addColorStop(1, "rgba(0,0,0,0)");
-        ctx.fillStyle = g;
-        ctx.fillRect(cx - 32, cy - 32, 64, 64);
-      }
+      speckle(ctx, w, h, rng, 6500, "165,168,172", 0.025, 0.09, 1.4);
+      speckle(ctx, w, h, rng, 4000, "12,12,14", 0.03, 0.1, 1.4);
     },
     { aniso }
   );
@@ -369,50 +960,16 @@ function footpathTexture(rng, aniso = 1) {
       const s = w / n;
       for (let y = 0; y < n; y++) {
         for (let x = 0; x < n; x++) {
-          ctx.fillStyle = rgbk([156, 150, 138], 0.82 + rng() * 0.3);
+          ctx.fillStyle = rgbk([178, 173, 162], 0.94 + rng() * 0.1);
           ctx.fillRect(x * s, y * s, s, s);
         }
       }
-      speckle(ctx, w, h, rng, 5000, "60,55,48", 0.04, 0.2, 2);
-      speckle(ctx, w, h, rng, 2000, "230,225,210", 0.03, 0.12, 2);
-      ctx.fillStyle = "rgba(30,26,22,0.55)";
+      speckle(ctx, w, h, rng, 2800, "80,74,64", 0.025, 0.075, 1.5);
+      speckle(ctx, w, h, rng, 1500, "240,236,226", 0.025, 0.07, 1.5);
+      ctx.fillStyle = "rgba(70,64,56,0.38)";
       for (let i = 0; i <= n; i++) {
         ctx.fillRect(i * s - 1.5, 0, 3, h);
         ctx.fillRect(0, i * s - 1.5, w, 3);
-      }
-      for (let i = 0; i < 12; i++) {
-        const cx = rng() * w;
-        const cy = rng() * h;
-        const R = 10 + rng() * 40;
-        const g = ctx.createRadialGradient(cx, cy, 1, cx, cy, R);
-        g.addColorStop(0, rng() < 0.6 ? "rgba(40,30,20,0.3)" : "rgba(120,90,55,0.25)");
-        g.addColorStop(1, "rgba(0,0,0,0)");
-        ctx.fillStyle = g;
-        ctx.fillRect(cx - R, cy - R, R * 2, R * 2);
-      }
-      for (let i = 0; i < 7; i++) {
-        const cx = rng() * w;
-        const cy = rng() * h;
-        for (let k = 0; k < 8; k++) {
-          ctx.fillStyle = `rgba(120,18,14,${0.35 + rng() * 0.3})`;
-          ctx.beginPath();
-          ctx.arc(cx + (rng() - 0.5) * 14, cy + (rng() - 0.5) * 14, 1 + rng() * 3, 0, TAU);
-          ctx.fill();
-        }
-      }
-      ctx.strokeStyle = "rgba(12,10,8,0.6)";
-      ctx.lineWidth = 1.4;
-      for (let i = 0; i < 3; i++) {
-        ctx.beginPath();
-        let x = rng() * w;
-        let y = rng() * h;
-        ctx.moveTo(x, y);
-        for (let k = 0; k < 7; k++) {
-          x += (rng() - 0.5) * 36;
-          y += (rng() - 0.5) * 36;
-          ctx.lineTo(x, y);
-        }
-        ctx.stroke();
       }
     },
     { aniso }
@@ -425,11 +982,9 @@ function curbTexture() {
     32,
     (ctx, w, h) => {
       for (let i = 0; i < 4; i++) {
-        ctx.fillStyle = i % 2 ? "#e9e4d6" : "#1d1d1f";
+        ctx.fillStyle = i % 2 ? "#f0ece0" : "#222428";
         ctx.fillRect((i * w) / 4, 0, w / 4, h);
       }
-      ctx.fillStyle = "rgba(60,45,30,0.35)";
-      ctx.fillRect(0, h * 0.6, w, h * 0.4);
     },
     {}
   );
@@ -668,13 +1223,14 @@ function skyTexture() {
     512,
     (ctx, w, h) => {
       const g = ctx.createLinearGradient(0, 0, 0, h);
-      g.addColorStop(0, "#2d5a9c");
-      g.addColorStop(0.28, "#5f93cc");
-      g.addColorStop(0.42, "#b9d0e4");
-      g.addColorStop(0.485, "#ffe0ae");
-      g.addColorStop(0.5, "#ffc98a");
-      g.addColorStop(0.56, "#e8a874");
-      g.addColorStop(1, "#8f6a4f");
+      g.addColorStop(0, "#214b8a");
+      g.addColorStop(0.24, "#4b82c2");
+      g.addColorStop(0.39, "#a6c5e0");
+      g.addColorStop(0.465, "#f5d3a4");
+      g.addColorStop(0.495, "#ffcf8c");
+      g.addColorStop(0.515, "#f7b575");
+      g.addColorStop(0.57, "#df9c68");
+      g.addColorStop(1, "#7c5a40");
       ctx.fillStyle = g;
       ctx.fillRect(0, 0, w, h);
     },
@@ -876,34 +1432,140 @@ function drawMenuCanvas(canvas, { lang, ratePerCup }) {
 
 function makeShared(rng, aniso) {
   const S = {};
-  S.woodTex = woodTexture(rng, [128, 82, 46], aniso);
-  S.woodDarkTex = woodTexture(rng, [78, 48, 28], aniso);
-  S.wood = std(0xffffff, 0.8, { map: S.woodTex, bumpMap: S.woodTex, bumpScale: 0.6 });
-  S.woodDark = std(0xffffff, 0.85, { map: S.woodDarkTex, bumpMap: S.woodDarkTex, bumpScale: 0.6 });
-  S.steel = metal(0xc6cacd, 0.32, 0.92);
-  S.steelDull = metal(0x9ea3a7, 0.5, 0.85);
-  S.alu = metal(0xb9bab6, 0.42, 0.88);
-  S.soot = std(0x1a1816, 0.95);
-  S.black = std(0x151515, 0.7);
-  S.blackMetal = metal(0x202022, 0.5, 0.6);
-  S.rubber = std(0x101010, 0.95);
+  S.woodPBR = makeWoodPBR(rng, [128, 82, 46], aniso);
+  S.woodDarkPBR = makeWoodPBR(rng, [78, 48, 28], aniso);
+  S.woodTex = S.woodPBR.map;
+  S.woodDarkTex = S.woodDarkPBR.map;
+  S.wood = std(0xffffff, 1.0, {
+    map: S.woodPBR.map,
+    normalMap: S.woodPBR.normalMap,
+    normalScale: new THREE.Vector2(0.85, 0.85),
+    roughnessMap: S.woodPBR.roughnessMap
+  });
+  S.woodDark = std(0xffffff, 1.0, {
+    map: S.woodDarkPBR.map,
+    normalMap: S.woodDarkPBR.normalMap,
+    normalScale: new THREE.Vector2(0.9, 0.9),
+    roughnessMap: S.woodDarkPBR.roughnessMap
+  });
+
+  // Clean satin stainless steel & aluminum (no harsh glare or striped normal banding)
+  const aluBrushed = makeBrushedMetalPBR(0.38, 0.56, aniso);
+  S.steel = metal(0xc8cdd2, 0.44, 0.78, {
+    envMapIntensity: 0.65
+  });
+  S.steelDull = metal(0xa4a9ad, 0.54, 0.74, {
+    normalMap: aluBrushed.normalMap,
+    normalScale: new THREE.Vector2(0.12, 0.12),
+    envMapIntensity: 0.55
+  });
+  S.alu = metal(0xbebfb9, 0.48, 0.78, {
+    normalMap: aluBrushed.normalMap,
+    normalScale: new THREE.Vector2(0.12, 0.12),
+    envMapIntensity: 0.6
+  });
+
+  S.soot = std(0x1a1715, 0.96);
+  S.black = std(0x161617, 0.72);
+  S.blackMetal = metal(0x222326, 0.46, 0.68);
+  S.rubber = std(0x121213, 0.92);
   S.glass = new THREE.MeshPhysicalMaterial({
-    color: 0xe8f4ff,
-    roughness: 0.05,
+    color: 0xeaf5ff,
+    roughness: 0.04,
     metalness: 0,
+    ior: 1.5,
+    reflectivity: 0.95,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.04,
     transparent: true,
-    opacity: 0.26,
+    opacity: 0.28,
     side: THREE.DoubleSide,
     depthWrite: false,
-    envMapIntensity: 1.4
+    envMapIntensity: 1.65
   });
-  S.tea = std(0xb0611f, 0.3, { emissive: 0x2a1204, emissiveIntensity: 0.5 });
-  S.foam = std(0xe0c08f, 0.9);
-  S.clay = std(0xb2562b, 0.92);
-  S.red = std(0xc1272d, 0.55);
-  S.skin = (c) => std(c, 0.62);
-  S.lungi = std(0xffffff, 0.9, { map: lungiTexture(rng) });
-  S.gamchha = std(0xffffff, 0.95, { map: gamchhaTexture(), side: THREE.DoubleSide });
+
+  // Hot masala chai liquid with foam swirl, spice specks & glossy clearcoat
+  const chaiTex = makeChaiLiquidTex();
+  S.tea = new THREE.MeshPhysicalMaterial({
+    color: 0xffffff,
+    map: chaiTex,
+    roughness: 0.14,
+    metalness: 0.0,
+    clearcoat: 0.92,
+    clearcoatRoughness: 0.08,
+    emissive: 0x331604,
+    emissiveIntensity: 0.38,
+    envMapIntensity: 1.2
+  });
+  S.foam = std(0xe4c694, 0.88);
+
+  // Terracotta clay PBR (kulhad + damp water matka)
+  const kulhadPBR = makeTerracottaPBR([182, 90, 46], false, aniso);
+  const matkaPBR = makeTerracottaPBR([166, 80, 42], true, aniso);
+  S.clay = std(0xffffff, 1.0, {
+    map: kulhadPBR.map,
+    normalMap: kulhadPBR.normalMap,
+    normalScale: new THREE.Vector2(0.75, 0.75),
+    roughnessMap: kulhadPBR.roughnessMap,
+    side: THREE.DoubleSide
+  });
+  S.matkaClay = std(0xffffff, 1.0, {
+    map: matkaPBR.map,
+    normalMap: matkaPBR.normalMap,
+    normalScale: new THREE.Vector2(0.95, 0.95),
+    roughnessMap: matkaPBR.roughnessMap,
+    side: THREE.DoubleSide
+  });
+
+  // Woven cotton fabrics with sheen + weave normal
+  const fabricMaps = makeFabricMaps(36, aniso);
+  S.fabricNormal = fabricMaps.normalMap;
+  S.fabricRough = fabricMaps.roughnessMap;
+  S.red = std(0xc1272d, 0.52);
+  // Natural human skin material with soft subsurface-like peach sheen & subtle skin clearcoat
+  S.skin = (c) =>
+    new THREE.MeshPhysicalMaterial({
+      color: c,
+      roughness: 0.56,
+      metalness: 0.0,
+      clearcoat: 0.14,
+      clearcoatRoughness: 0.62,
+      sheen: 0.32,
+      sheenColor: new THREE.Color(0xd98a6c),
+      sheenRoughness: 0.72
+    });
+  // Bark & leaf materials for natural-3d-world
+  const barkPBR = makeBarkPBR(aniso);
+  S.bark = std(0xffffff, 1.0, {
+    map: barkPBR.map,
+    normalMap: barkPBR.normalMap,
+    normalScale: new THREE.Vector2(1.1, 1.1),
+    roughnessMap: barkPBR.roughnessMap
+  });
+  S.lungi = new THREE.MeshPhysicalMaterial({
+    color: 0xffffff,
+    map: lungiTexture(rng),
+    normalMap: fabricMaps.normalMap,
+    normalScale: new THREE.Vector2(0.55, 0.55),
+    roughnessMap: fabricMaps.roughnessMap,
+    roughness: 1.0,
+    sheen: 0.6,
+    sheenRoughness: 0.8
+  });
+  S.gamchha = new THREE.MeshPhysicalMaterial({
+    color: 0xffffff,
+    map: gamchhaTexture(),
+    normalMap: fabricMaps.normalMap,
+    normalScale: new THREE.Vector2(0.55, 0.55),
+    roughnessMap: fabricMaps.roughnessMap,
+    roughness: 1.0,
+    sheen: 0.65,
+    sheenRoughness: 0.82,
+    side: THREE.DoubleSide
+  });
+
+  S.shutterMaps = makeShutterNormal(aniso);
+  S.counterTileMaps = makeCounterTileMaps(aniso);
   S.steam = steamTexture();
   S.glow = glowTexture([
     [0, "rgba(255,220,150,1)"],
@@ -963,7 +1625,7 @@ function makeKulhad(S) {
       [0.034, 0.076],
       [0.03, 0.02]
     ],
-    new THREE.MeshStandardMaterial({ color: 0xb85a2c, roughness: 0.95, side: THREE.DoubleSide }),
+    S.clay,
     16
   );
 }
@@ -1148,7 +1810,7 @@ function makeMatka(S) {
       [0.12, 0.43],
       [0.115, 0.44]
     ],
-    new THREE.MeshStandardMaterial({ color: 0xa8532c, roughness: 0.95, side: THREE.DoubleSide }),
+    S.matkaClay,
     28
   );
   pot.position.y = 0.72;
@@ -1310,8 +1972,26 @@ function createPerson(o, S) {
   } = o;
   const root = new THREE.Group();
   const skinM = S.skin(skin);
-  const shirtM = std(shirt, 0.88);
-  const lowerM = lungi ? S.lungi : std(lower, 0.9);
+  const shirtM = new THREE.MeshPhysicalMaterial({
+    color: shirt,
+    normalMap: S.fabricNormal,
+    normalScale: new THREE.Vector2(0.32, 0.32),
+    roughnessMap: S.fabricRough,
+    roughness: 1.0,
+    sheen: 0.45,
+    sheenRoughness: 0.8
+  });
+  const lowerM = lungi
+    ? S.lungi
+    : new THREE.MeshPhysicalMaterial({
+        color: lower,
+        normalMap: S.fabricNormal,
+        normalScale: new THREE.Vector2(0.3, 0.3),
+        roughnessMap: S.fabricRough,
+        roughness: 1.0,
+        sheen: 0.38,
+        sheenRoughness: 0.82
+      });
   const g = new THREE.Group();
   root.add(g);
 
@@ -1319,26 +1999,38 @@ function createPerson(o, S) {
   torso.position.y = 0.27;
   torso.scale.z = 0.76;
   g.add(torso);
+  // Subtle shirt collar band for realistic silhouette
+  const collar = cyl(0.068, 0.078, 0.045, shirtM, 16, 0, 0.555, 0);
+  collar.scale.z = 0.92;
+  g.add(collar);
   [-1, 1].forEach((s) => g.add(sphere(0.066, shirtM, s * 0.168, 0.5, 0, 12, 8)));
   g.add(cyl(0.048, 0.052, 0.1, skinM, 12, 0, 0.6, 0));
 
   const head = new THREE.Group();
   head.position.y = 0.73;
   g.add(head);
-  const skull = sphere(0.1, skinM, 0, 0, 0, 20, 14);
+  const skull = sphere(0.1, skinM, 0, 0, 0, 22, 16);
   skull.scale.set(1, 1.14, 1.04);
   head.add(skull);
-  head.add(sphere(0.02, skinM, 0, -0.01, 0.105, 8, 6));
+  // Softly sculpted nose + bridge
+  const noseTip = sphere(0.02, skinM, 0, -0.012, 0.106, 10, 8);
+  const noseBridge = cyl(0.009, 0.013, 0.042, skinM, 8, 0, 0.012, 0.098);
+  noseBridge.rotation.x = -0.22;
+  head.add(noseTip, noseBridge);
+  const eyeWhiteM = new THREE.MeshPhysicalMaterial({ color: 0xf4f1ea, roughness: 0.18, clearcoat: 0.85, clearcoatRoughness: 0.08 });
+  const glintM = new THREE.MeshBasicMaterial({ color: 0xffffff });
+  const hairM = new THREE.MeshPhysicalMaterial({ color: hair, roughness: 0.72, sheen: 0.4, sheenColor: new THREE.Color(0x4a3b2f), sheenRoughness: 0.65 });
   [-1, 1].forEach((s) => {
     const ear = sphere(0.026, skinM, s * 0.1, 0, 0, 8, 6);
     ear.scale.set(0.5, 1, 0.8);
     head.add(ear);
-    head.add(sphere(0.011, std(0xf4f1ea, 0.4), s * 0.036, 0.022, 0.088, 8, 6));
-    head.add(sphere(0.006, S.black, s * 0.036, 0.022, 0.097, 6, 4));
-    head.add(box(0.05, 0.007, 0.012, std(hair, 0.9), s * 0.037, 0.05, 0.092));
+    head.add(sphere(0.0115, eyeWhiteM, s * 0.036, 0.022, 0.088, 10, 8));
+    head.add(sphere(0.0062, S.black, s * 0.036, 0.022, 0.0975, 8, 6));
+    // Specular eye catchlight
+    head.add(sphere(0.0022, glintM, s * 0.036 + 0.0025, 0.0245, 0.102, 5, 4));
+    head.add(box(0.05, 0.0075, 0.014, hairM, s * 0.037, 0.05, 0.092));
   });
-  const hairM = std(hair, 0.9);
-  const cap = new THREE.Mesh(new THREE.SphereGeometry(0.108, 20, 10, 0, TAU, 0, Math.PI * 0.46), hairM);
+  const cap = new THREE.Mesh(new THREE.SphereGeometry(0.108, 22, 12, 0, TAU, 0, Math.PI * 0.46), hairM);
   cap.position.set(0, 0.012, -0.006);
   cap.scale.set(1, 1.1, 1.06);
   head.add(cap);
@@ -1447,9 +2139,9 @@ function createPerson(o, S) {
 
 function makeAutoRickshaw(S, bodyColor = 0xf0c02a) {
   const g = new THREE.Group();
-  const paint = std(bodyColor, 0.4, { metalness: 0.15 });
-  const green = std(0x2f8a4a, 0.45, { metalness: 0.15 });
-  const hoodM = std(0x181a1d, 0.85);
+  const paint = new THREE.MeshPhysicalMaterial({ color: bodyColor, roughness: 0.3, metalness: 0.18, clearcoat: 0.85, clearcoatRoughness: 0.12 });
+  const green = new THREE.MeshPhysicalMaterial({ color: 0x2f8a4a, roughness: 0.34, metalness: 0.18, clearcoat: 0.8, clearcoatRoughness: 0.14 });
+  const hoodM = std(0x181a1d, 0.84, { normalMap: S.fabricNormal, normalScale: new THREE.Vector2(0.35, 0.35) });
   // floor + lower cabin
   g.add(box(1.7, 0.08, 1.25, S.blackMetal, -0.15, 0.32, 0));
   [-1, 1].forEach((s) => {
@@ -1519,7 +2211,7 @@ function makeAutoRickshaw(S, bodyColor = 0xf0c02a) {
 
 function makeScooter(S, color = 0x2a56a8) {
   const g = new THREE.Group();
-  const paint = std(color, 0.35, { metalness: 0.25 });
+  const paint = new THREE.MeshPhysicalMaterial({ color, roughness: 0.24, metalness: 0.32, clearcoat: 0.95, clearcoatRoughness: 0.09 });
   [[0.52, 0.2], [-0.48, 0.2]].forEach(([x, y]) => {
     const t = cyl(0.2, 0.2, 0.1, S.rubber, 20);
     t.rotation.x = Math.PI / 2;
@@ -1547,35 +2239,6 @@ function makeScooter(S, color = 0x2a56a8) {
 /*  Animals / nature                                                   */
 /* ------------------------------------------------------------------ */
 
-function makeDog(S) {
-  const g = new THREE.Group();
-  const fur = std(0xb98a52, 0.95);
-  const dark = std(0x6e4a2a, 0.95);
-  const body = sphere(0.2, fur, 0, 0.16, 0, 16, 12);
-  body.scale.set(1.55, 0.8, 0.9);
-  const head = new THREE.Group();
-  head.position.set(0.36, 0.12, 0.08);
-  const skull = sphere(0.11, fur, 0, 0, 0, 14, 10);
-  skull.scale.set(1.1, 0.9, 0.95);
-  const snout = sphere(0.06, fur, 0.1, -0.03, 0, 10, 8);
-  snout.scale.set(1.4, 0.8, 0.9);
-  const nose = sphere(0.018, S.black, 0.17, -0.02, 0, 6, 4);
-  const ear = sphere(0.055, dark, -0.02, 0.03, 0.1, 8, 6);
-  ear.scale.set(0.6, 1, 0.4);
-  const ear2 = ear.clone();
-  ear2.position.z = -0.1;
-  head.add(skull, snout, nose, ear, ear2);
-  const tail = strut([-0.28, 0.14, 0], [-0.46, 0.12, 0.12], 0.025, fur, 6);
-  g.add(body, head, tail);
-  [[0.22, 0.05, 0.16], [0.22, 0.05, -0.1], [-0.15, 0.05, 0.18]].forEach(([x, y, z]) => {
-    const p = sphere(0.045, fur, x, y, z, 8, 6);
-    p.scale.set(1.5, 0.7, 0.8);
-    g.add(p);
-  });
-  g.userData.body = body;
-  return g;
-}
-
 function makeCrow(S) {
   const g = new THREE.Group();
   const m = std(0x121214, 0.6, { metalness: 0.15 });
@@ -1598,29 +2261,77 @@ function makeCrow(S) {
   return g;
 }
 
-function makeTree(rng, scale = 1) {
+function makeTree(rng, scale = 1, S = null) {
   const g = new THREE.Group();
-  const bark = std(0x4a3626, 0.95);
-  const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.42, 3.6, 10), bark);
+  const bark = S && S.bark ? S.bark : std(0x4a3626, 0.95);
+  const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.44, 3.6, 12), bark);
   trunk.position.y = 1.8;
   g.add(trunk);
   [[-0.8, 3.4, 0.4, 0.3, 1.3], [0.9, 3.5, -0.2, -0.3, 1.2], [0.1, 3.8, -0.9, 0.1, 1.1]].forEach(([dx, y, dz, rz, l]) => {
-    const b = cyl(0.1, 0.17, l * 1.4, bark, 7);
+    const b = cyl(0.1, 0.17, l * 1.4, bark, 8);
     b.position.set(dx * 0.5, y, dz * 0.5);
     b.rotation.z = rz * 2;
     g.add(b);
   });
-  const leaves = [std(0x3f6b2a, 0.9), std(0x4f7d32, 0.9), std(0x2f5a24, 0.9), std(0x5f8a3a, 0.9)];
-  for (let i = 0; i < 26; i++) {
+  const leafPalette = [0x3c6928, 0x4f7d32, 0x2e5722, 0x628e3c, 0x45742c];
+  const leaves = leafPalette.map(
+    (c) =>
+      new THREE.MeshPhysicalMaterial({
+        color: c,
+        roughness: 0.76,
+        sheen: 0.35,
+        sheenColor: new THREE.Color(0x98b95a),
+        sheenRoughness: 0.72
+      })
+  );
+  for (let i = 0; i < 32; i++) {
     const a = rng() * TAU;
-    const r = 0.6 + rng() * 2.2;
-    const s = 0.9 + rng() * 1.1;
-    const m = new THREE.Mesh(new THREE.IcosahedronGeometry(s, 1), leaves[(rng() * 4) | 0]);
-    m.position.set(Math.cos(a) * r, 4.4 + rng() * 2.6, Math.sin(a) * r);
-    m.scale.y = 0.75;
+    const r = 0.5 + rng() * 2.3;
+    const s = 0.85 + rng() * 1.05;
+    const m = new THREE.Mesh(new THREE.IcosahedronGeometry(s, 1), leaves[(rng() * leaves.length) | 0]);
+    m.position.set(Math.cos(a) * r, 4.35 + rng() * 2.7, Math.sin(a) * r);
+    m.scale.set(1.0 + (rng() - 0.5) * 0.25, 0.72 + (rng() - 0.5) * 0.15, 1.0 + (rng() - 0.5) * 0.25);
+    m.rotation.set(rng() * 0.4, rng() * TAU, rng() * 0.4);
     g.add(m);
   }
   g.scale.setScalar(scale);
+  return g;
+}
+
+/** Small natural terracotta planter with leafy shrub & marigold blossoms */
+function makePlanter(S, rng) {
+  const g = new THREE.Group();
+  const pot = lathe(
+    [
+      [0, 0],
+      [0.14, 0],
+      [0.18, 0.18],
+      [0.22, 0.32],
+      [0.24, 0.34],
+      [0.21, 0.35],
+      [0.19, 0.3]
+    ],
+    S.matkaClay,
+    20
+  );
+  g.add(pot);
+  const soil = cyl(0.185, 0.185, 0.03, std(0x3a2a1c, 0.96), 16, 0, 0.295, 0);
+  g.add(soil);
+  const leafM = new THREE.MeshPhysicalMaterial({ color: 0x3b6e2a, roughness: 0.72, sheen: 0.4, sheenColor: new THREE.Color(0x94b85e) });
+  const leafM2 = new THREE.MeshPhysicalMaterial({ color: 0x4f8636, roughness: 0.7, sheen: 0.4, sheenColor: new THREE.Color(0xa6cb6a) });
+  for (let i = 0; i < 10; i++) {
+    const a = (i / 10) * TAU + rng() * 0.3;
+    const r = 0.05 + rng() * 0.1;
+    const leaf = sphere(0.08 + rng() * 0.035, i % 2 ? leafM : leafM2, Math.cos(a) * r, 0.42 + rng() * 0.18, Math.sin(a) * r, 10, 8);
+    leaf.scale.set(1.15, 0.75, 0.95);
+    g.add(leaf);
+  }
+  const flowerCols = [0xf5760a, 0xffc21a, 0xe84d2a];
+  for (let i = 0; i < 6; i++) {
+    const a = (i / 6) * TAU + rng() * 0.4;
+    const fl = sphere(0.028, std(flowerCols[i % 3], 0.8), Math.cos(a) * 0.11, 0.56 + rng() * 0.08, Math.sin(a) * 0.11, 8, 6);
+    g.add(fl);
+  }
   return g;
 }
 
@@ -1673,9 +2384,9 @@ function makeLamp(S) {
 
 function makeCar(S, color = 0xf2f2f0) {
   const g = new THREE.Group();
-  const paint = std(color, 0.28, { metalness: 0.35 });
+  const paint = new THREE.MeshPhysicalMaterial({ color, roughness: 0.2, metalness: 0.42, clearcoat: 1.0, clearcoatRoughness: 0.07 });
   const dark = std(0x16181b, 0.6);
-  const tint = new THREE.MeshPhysicalMaterial({ color: 0x1b2733, roughness: 0.08, metalness: 0.1, transparent: true, opacity: 0.4, depthWrite: false });
+  const tint = new THREE.MeshPhysicalMaterial({ color: 0x1b2733, roughness: 0.06, metalness: 0.1, ior: 1.5, clearcoat: 1.0, clearcoatRoughness: 0.05, transparent: true, opacity: 0.44, depthWrite: false });
   g.add(box(3.7, 0.5, 1.64, paint, 0, 0.55, 0));
   const hood = box(1.0, 0.1, 1.56, paint, 1.28, 0.84, 0);
   hood.rotation.z = -0.07;
@@ -2039,7 +2750,7 @@ function addCity(E) {
 
   // trees along the footpath
   [-28, 21.5, 33, -40].forEach((x, i) => {
-    const t = makeTree(rng, 0.7 + (i % 2) * 0.15);
+    const t = makeTree(rng, 0.7 + (i % 2) * 0.15, S);
     t.position.set(x, FPc, 3.3);
     enableShadows(t, true, false);
     scene.add(t);
@@ -2396,6 +3107,8 @@ function addTraffic(E) {
 
 const CAMERA_PRESETS = {
   stall: { pos: [4.9, 2.35, 9.3], target: [0.2, 1.35, 0.9] },
+  customer: { pos: [0.35, 1.66, 3.15], target: [-0.65, 1.35, 0.85] },
+  ride: { pos: [-10, 1.35, 7.2], target: [0, 1.3, 1.5] },
   counter: { pos: [-0.9, 1.75, 4.5], target: [-1.5, 1.2, 0.8] },
   patiyu: { pos: [-2.6, 1.6, 5.0], target: [-4.0, 1.35, 2.2] },
   market: { pos: [2, 5.2, 20.5], target: [0, 1.6, 0] },
@@ -2473,8 +3186,12 @@ function matKey(m) {
   const hex = (c) => (c && c.getHexString ? c.getHexString() : "");
   return [
     m.type, hex(m.color), m.roughness, m.metalness, m.opacity, m.transparent, m.side, m.depthWrite,
-    m.map ? m.map.uuid : "", m.bumpMap ? m.bumpMap.uuid : "", m.bumpScale, hex(m.emissive), m.emissiveIntensity,
-    m.emissiveMap ? m.emissiveMap.uuid : "", m.polygonOffset, m.envMapIntensity, m.flatShading
+    m.map ? m.map.uuid : "", m.bumpMap ? m.bumpMap.uuid : "", m.bumpScale,
+    m.normalMap ? m.normalMap.uuid : "", m.normalScale ? `${m.normalScale.x},${m.normalScale.y}` : "",
+    m.roughnessMap ? m.roughnessMap.uuid : "", m.metalnessMap ? m.metalnessMap.uuid : "", m.aoMap ? m.aoMap.uuid : "",
+    hex(m.emissive), m.emissiveIntensity, m.emissiveMap ? m.emissiveMap.uuid : "",
+    m.clearcoat || 0, m.clearcoatRoughness || 0, m.sheen || 0, m.sheenRoughness || 0, m.ior || 1.5,
+    m.polygonOffset, m.envMapIntensity, m.flatShading
   ].join("|");
 }
 
@@ -2527,6 +3244,542 @@ function mergeStatic(scene) {
 
 const FP = 0.13; // footpath height
 
+/* ------------------------------------------------------------------ */
+/*  Moods (Day / Sunset / Night) + Extra Tapri Props & Ambient Audio   */
+/* ------------------------------------------------------------------ */
+
+const MOODS = {
+  day: {
+    sky: ["#1f5fae", "#5d9ee0", "#b7daf2", "#e8f2f7", "#fff5dc", "#e8dcc4", "#9c8b70"],
+    fog: 0xd6e6f0,
+    fogDensity: 0.0075,
+    hemiSky: 0xddeeff,
+    hemiGround: 0x7d6e58,
+    hemiInt: 0.85,
+    sunColor: 0xfff3d8,
+    sunInt: 3.1,
+    rimInt: 0.35,
+    bulbScale: 0.25,
+    fairyInt: 0.35,
+    neonInt: 0.45,
+    exposure: 0.9,
+    sunGlowOp: 0.55
+  },
+  sunset: {
+    sky: ["#214b8a", "#4b82c2", "#a6c5e0", "#f5d3a4", "#ffcf8c", "#f7b575", "#7c5a40"],
+    fog: 0xe3c298,
+    fogDensity: 0.0102,
+    hemiSky: 0xffe0b8,
+    hemiGround: 0x6a5238,
+    hemiInt: 0.55,
+    sunColor: 0xffc383,
+    sunInt: 3.0,
+    rimInt: 0.38,
+    bulbScale: 1.0,
+    fairyInt: 1.65,
+    neonInt: 1.45,
+    exposure: 0.86,
+    sunGlowOp: 1.0
+  },
+  night: {
+    sky: ["#060914", "#0c1528", "#15233c", "#1d2a42", "#262b42", "#1a1f30", "#0e1118"],
+    fog: 0x111827,
+    fogDensity: 0.0135,
+    hemiSky: 0x3b5888,
+    hemiGround: 0x1e1812,
+    hemiInt: 0.36,
+    sunColor: 0x7fa4e8,
+    sunInt: 0.65,
+    rimInt: 0.42,
+    bulbScale: 1.7,
+    fairyInt: 2.6,
+    neonInt: 2.4,
+    exposure: 0.92,
+    sunGlowOp: 0.1
+  }
+};
+
+function drawSkyGradient(canvas, stops) {
+  const ctx = canvas.getContext("2d");
+  const w = canvas.width;
+  const h = canvas.height;
+  const g = ctx.createLinearGradient(0, 0, 0, h);
+  const pos = [0, 0.24, 0.39, 0.465, 0.495, 0.515, 1];
+  stops.forEach((c, i) => g.addColorStop(pos[i], c));
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, w, h);
+}
+
+/** UPI / QR Code payment standee */
+function makeQRStandee(S) {
+  const g = new THREE.Group();
+  const base = box(0.16, 0.018, 0.08, std(0x1f2937, 0.4, { metalness: 0.2 }), 0, 0.009, 0);
+  const body = box(0.15, 0.21, 0.014, std(0xf8fafc, 0.35), 0, 0.115, 0);
+  const tex = canvasTex(256, 360, (ctx, w, h) => {
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, w, h);
+    ctx.fillStyle = "#0f766e";
+    ctx.fillRect(0, 0, w, 62);
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "bold 28px Outfit, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("SCAN & PAY", w / 2, 42);
+    // Crisp pseudo-QR matrix
+    const rng = makeRng(4409);
+    const cell = 11;
+    const ox = 34;
+    const oy = 84;
+    ctx.fillStyle = "#111827";
+    for (let r = 0; r < 17; r++) {
+      for (let c = 0; c < 17; c++) {
+        const corner =
+          (r < 5 && c < 5) ||
+          (r < 5 && c > 11) ||
+          (r > 11 && c < 5);
+        if (corner || rng() > 0.48) {
+          ctx.fillRect(ox + c * cell, oy + r * cell, cell - 1, cell - 1);
+        }
+      }
+    }
+    // Clean finder inner white boxes
+    [[0, 0], [0, 12], [12, 0]].forEach(([rr, cc]) => {
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(ox + (cc + 1) * cell, oy + (rr + 1) * cell, cell * 3 - 1, cell * 3 - 1);
+      ctx.fillStyle = "#0f766e";
+      ctx.fillRect(ox + (cc + 2) * cell - 2, oy + (rr + 2) * cell - 2, cell + 3, cell + 3);
+    });
+    ctx.fillStyle = "#1e293b";
+    ctx.font = "bold 24px Outfit, sans-serif";
+    ctx.fillText("UPI • GPay • PhonePe", w / 2, 316);
+    ctx.fillStyle = "#f59e0b";
+    ctx.fillRect(28, 332, w - 56, 10);
+  });
+  const face = new THREE.Mesh(new THREE.PlaneGeometry(0.14, 0.2), std(0xffffff, 0.35, { map: tex }));
+  face.userData.noMerge = true;
+  face.position.set(0, 0.115, 0.0085);
+  face.userData.hotspot = "qr";
+  body.userData.hotspot = "qr";
+  g.add(base, body, face);
+  g.userData.hotspot = "qr";
+  return g;
+}
+
+/** Countertop glass showcase with Khari puffs, Maskabun & Gathiya */
+function makeSnackShowcase(S, rng) {
+  const g = new THREE.Group();
+  const w = 0.52;
+  const h = 0.32;
+  const d = 0.28;
+  g.add(box(w, 0.02, d, S.steel, 0, 0.01, 0));
+  g.add(box(w, 0.02, d, S.steel, 0, h, 0));
+  g.add(box(w - 0.04, 0.012, d - 0.04, S.steelDull, 0, h * 0.52, 0));
+  [[-w / 2, -d / 2], [w / 2, -d / 2], [-w / 2, d / 2], [w / 2, d / 2]].forEach(([cx, cz]) => {
+    g.add(box(0.016, h, 0.016, S.steel, cx, h / 2, cz));
+  });
+  // Transparent glass enclosure
+  const front = new THREE.Mesh(new THREE.PlaneGeometry(w - 0.02, h - 0.03), S.glass);
+  front.position.set(0, h / 2, d / 2 + 0.001);
+  g.add(front);
+  [-1, 1].forEach((sx) => {
+    const side = new THREE.Mesh(new THREE.PlaneGeometry(d - 0.02, h - 0.03), S.glass);
+    side.position.set(sx * (w / 2 + 0.001), h / 2, 0);
+    side.rotation.y = Math.PI / 2;
+    g.add(side);
+  });
+  // Khari puffs (top shelf)
+  const khariM = std(0xd89f4e, 0.72);
+  for (let i = 0; i < 6; i++) {
+    const k = box(0.068, 0.032, 0.046, khariM, -0.17 + (i % 3) * 0.085, h * 0.56 + Math.floor(i / 3) * 0.032, -0.02 + (i % 2) * 0.04);
+    k.rotation.y = (rng() - 0.5) * 0.3;
+    g.add(k);
+  }
+  // Maskabun (bottom shelf left)
+  const bunM = std(0xc98842, 0.78);
+  const butterM = std(0xfff1b8, 0.45);
+  [-0.14, -0.04].forEach((bx) => {
+    const bun = sphere(0.042, bunM, bx, 0.048, 0.02, 12, 8);
+    bun.scale.y = 0.72;
+    g.add(bun);
+    g.add(box(0.046, 0.008, 0.038, butterM, bx, 0.046, 0.035));
+  });
+  // Gathiya tray (bottom shelf right)
+  const trayM = std(0xd8be78, 0.85);
+  g.add(box(0.18, 0.016, 0.16, S.steel, 0.12, 0.028, 0));
+  for (let i = 0; i < 12; i++) {
+    const st = cyl(0.008, 0.008, 0.075, trayM, 6, 0.06 + (rng() * 0.12), 0.046 + (i % 3) * 0.008, -0.05 + rng() * 0.1);
+    st.rotation.set(Math.PI / 2, rng() * Math.PI, rng() * 0.5);
+    g.add(st);
+  }
+  return g;
+}
+
+/** Live real-time analog wall clock */
+function makeWallClock(S) {
+  const g = new THREE.Group();
+  const rim = new THREE.Mesh(new THREE.TorusGeometry(0.17, 0.018, 12, 32), std(0x2a1d14, 0.45, { metalness: 0.3 }));
+  const faceTex = canvasTex(256, 256, (ctx, w, h) => {
+    ctx.fillStyle = "#faf6ec";
+    ctx.beginPath();
+    ctx.arc(128, 128, 124, 0, TAU);
+    ctx.fill();
+    for (let i = 0; i < 60; i++) {
+      const a = (i / 60) * TAU - Math.PI / 2;
+      const major = i % 5 === 0;
+      const r0 = major ? 96 : 108;
+      ctx.strokeStyle = major ? "#1e1b18" : "#78716c";
+      ctx.lineWidth = major ? 4 : 1.5;
+      ctx.beginPath();
+      ctx.moveTo(128 + Math.cos(a) * r0, 128 + Math.sin(a) * r0);
+      ctx.lineTo(128 + Math.cos(a) * 116, 128 + Math.sin(a) * 116);
+      ctx.stroke();
+    }
+    ctx.fillStyle = "#7c2d12";
+    ctx.font = "bold 20px Outfit, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("CHAI", 128, 178);
+  });
+  const face = new THREE.Mesh(new THREE.CircleGeometry(0.162, 32), std(0xffffff, 0.5, { map: faceTex }));
+  face.position.z = 0.004;
+  const hourHand = new THREE.Group();
+  const minHand = new THREE.Group();
+  const secHand = new THREE.Group();
+  hourHand.add(box(0.012, 0.075, 0.006, std(0x18181b, 0.5), 0, 0.032, 0.01));
+  minHand.add(box(0.008, 0.11, 0.006, std(0x18181b, 0.5), 0, 0.048, 0.014));
+  secHand.add(box(0.004, 0.125, 0.005, std(0xc1272d, 0.4), 0, 0.052, 0.018));
+  const pin = sphere(0.01, std(0xd99b38, 0.3, { metalness: 0.9 }), 0, 0, 0.02, 8, 6);
+  g.add(rim, face, hourHand, minHand, secHand, pin);
+  g.userData.dynamic = true;
+  const updateClock = () => {
+    const now = new Date();
+    const s = now.getSeconds() + now.getMilliseconds() / 1000;
+    const m = now.getMinutes() + s / 60;
+    const h = (now.getHours() % 12) + m / 60;
+    secHand.rotation.z = -(s / 60) * TAU;
+    minHand.rotation.z = -(m / 60) * TAU;
+    hourHand.rotation.z = -(h / 12) * TAU;
+  };
+  updateClock();
+  return { group: g, updateClock };
+}
+
+/** Warm festive fairy string lights draped along roof front */
+function makeFairyLights(S, x0, x1, y, z, count = 18) {
+  const g = new THREE.Group();
+  const wirePts = [];
+  const mats = [];
+  const bulbs = [];
+  for (let i = 0; i < count; i++) {
+    const t = i / (count - 1);
+    const px = x0 + (x1 - x0) * t;
+    const segSag = Math.sin((t * 3 % 1) * Math.PI) * 0.12;
+    const py = y - segSag;
+    wirePts.push(new THREE.Vector3(px, py, z));
+    const col = i % 3 === 0 ? 0xffc864 : i % 3 === 1 ? 0xffa852 : 0xffe49c;
+    const bm = new THREE.MeshStandardMaterial({
+      color: col,
+      emissive: col,
+      emissiveIntensity: 1.5,
+      roughness: 0.25
+    });
+    mats.push(bm);
+    const b = sphere(0.022, bm, px, py - 0.022, z, 8, 6);
+    g.add(b);
+    bulbs.push(b);
+    const gl = glowSprite(S, col, 0.28, 0.55);
+    gl.position.set(px, py - 0.022, z);
+    g.add(gl);
+    bulbs.push(gl);
+  }
+  const wire = new THREE.Mesh(
+    new THREE.TubeGeometry(new THREE.CatmullRomCurve3(wirePts), 36, 0.005, 4, false),
+    std(0x1f2937, 0.8)
+  );
+  g.add(wire);
+  return { group: g, mats, bulbs };
+}
+
+/** Glowing "CHAI" LED / Neon accent sign */
+function makeNeonChaiSign() {
+  const tex = canvasTex(256, 96, (ctx, w, h) => {
+    ctx.fillStyle = "#180c08";
+    ctx.fillRect(0, 0, w, h);
+    ctx.strokeStyle = "#ff9a3d";
+    ctx.lineWidth = 6;
+    ctx.strokeRect(6, 6, w - 12, h - 12);
+    ctx.fillStyle = "#ffe5b4";
+    ctx.font = "bold 54px Outfit, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.shadowColor = "#ff7b1a";
+    ctx.shadowBlur = 18;
+    ctx.fillText("CHAI", w / 2, h / 2 + 2);
+  });
+  const mat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    map: tex,
+    emissive: 0xff8c2b,
+    emissiveMap: tex,
+    emissiveIntensity: 1.4,
+    roughness: 0.25
+  });
+  const g = new THREE.Group();
+  g.add(box(0.68, 0.26, 0.04, std(0x1a1412, 0.7), 0, 0, 0));
+  const face = new THREE.Mesh(new THREE.PlaneGeometry(0.64, 0.23), mat);
+  face.userData.noMerge = true;
+  face.position.z = 0.022;
+  g.add(face);
+  return { group: g, mat };
+}
+
+/** Flying silhouette birds soaring in the sky */
+function makeFlyingBirds(rng, count = 7) {
+  const g = new THREE.Group();
+  const birdM = std(0x1f2228, 0.9, { side: THREE.DoubleSide });
+  const wingGeo = new THREE.BufferGeometry();
+  wingGeo.setAttribute(
+    "position",
+    new THREE.Float32BufferAttribute([0, 0, -0.06, 0.34, 0, 0.06, 0, 0, 0.08], 3)
+  );
+  wingGeo.computeVertexNormals();
+  const birds = [];
+  for (let i = 0; i < count; i++) {
+    const b = new THREE.Group();
+    b.userData.dynamic = true;
+    const wl = new THREE.Mesh(wingGeo, birdM);
+    const wr = new THREE.Mesh(wingGeo, birdM);
+    wr.scale.x = -1;
+    b.add(wl, wr);
+    const sc = 0.7 + rng() * 0.65;
+    b.scale.setScalar(sc);
+    b.userData = {
+      wl,
+      wr,
+      x: -36 + rng() * 72,
+      y: 9.5 + rng() * 6.5,
+      z: -14 - rng() * 18,
+      speed: 1.4 + rng() * 1.1,
+      phase: rng() * TAU
+    };
+    g.add(b);
+    birds.push(b);
+  }
+  const updateBirds = (t, dt) => {
+    for (const b of birds) {
+      const d = b.userData;
+      d.x += d.speed * dt;
+      if (d.x > 46) d.x = -46;
+      const flap = Math.sin(t * 6.2 + d.phase) * 0.55;
+      d.wl.rotation.z = flap;
+      d.wr.rotation.z = -flap;
+      b.position.set(d.x, d.y + Math.sin(t * 1.2 + d.phase) * 0.25, d.z);
+    }
+  };
+  return { group: g, updateBirds };
+}
+
+/** Lightweight rain streak system (toggled ON/OFF) */
+function makeRainSystem(rng, count = 420) {
+  const positions = new Float32Array(count * 6);
+  const meta = [];
+  for (let i = 0; i < count; i++) {
+    const x = -14 + rng() * 28;
+    const y = rng() * 11;
+    const z = -3 + rng() * 18;
+    const speed = 11 + rng() * 5;
+    meta.push({ x, y, z, speed });
+    const k = i * 6;
+    positions[k] = x;
+    positions[k + 1] = y;
+    positions[k + 2] = z;
+    positions[k + 3] = x - 0.08;
+    positions[k + 4] = y - 0.42;
+    positions[k + 5] = z;
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+  const mat = new THREE.LineBasicMaterial({ color: 0xcbe0f5, transparent: true, opacity: 0.42, depthWrite: false });
+  const lines = new THREE.LineSegments(geo, mat);
+  lines.visible = false;
+  lines.userData.noPick = true;
+  const updateRain = (dt, active) => {
+    lines.visible = active;
+    if (!active) return;
+    const arr = geo.attributes.position.array;
+    for (let i = 0; i < count; i++) {
+      const m = meta[i];
+      m.y -= m.speed * dt;
+      if (m.y < 0.05) {
+        m.y = 9.5 + (i % 5) * 0.6;
+      }
+      const k = i * 6;
+      arr[k] = m.x;
+      arr[k + 1] = m.y;
+      arr[k + 2] = m.z;
+      arr[k + 3] = m.x - 0.08;
+      arr[k + 4] = m.y - 0.42;
+      arr[k + 5] = m.z;
+    }
+    geo.attributes.position.needsUpdate = true;
+  };
+  return { lines, updateRain };
+}
+
+/** Synthesized cozy Web Audio ambient simmer/breeze (no external files, default OFF) */
+function createAmbientAudio() {
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return null;
+  const ctx = new AudioCtx();
+  const bufSize = ctx.sampleRate * 2;
+  const buf = ctx.createBuffer(1, bufSize, ctx.sampleRate);
+  const data = buf.getChannelData(0);
+  let last = 0;
+  for (let i = 0; i < bufSize; i++) {
+    const white = Math.random() * 2 - 1;
+    last = (last + 0.025 * white) / 1.025;
+    data[i] = last * 2.2;
+  }
+  const src = ctx.createBufferSource();
+  src.buffer = buf;
+  src.loop = true;
+  const filter = ctx.createBiquadFilter();
+  filter.type = "lowpass";
+  filter.frequency.value = 520;
+  const gain = ctx.createGain();
+  gain.gain.value = 0.08;
+  src.connect(filter);
+  filter.connect(gain);
+  gain.connect(ctx.destination);
+  src.start();
+  return {
+    setRain(on) {
+      filter.frequency.setTargetAtTime(on ? 1250 : 520, ctx.currentTime, 0.25);
+      gain.gain.setTargetAtTime(on ? 0.14 : 0.075, ctx.currentTime, 0.25);
+    },
+    stop() {
+      try {
+        src.stop();
+        ctx.close();
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+}
+
+/** Realistic two-tone scooter horn beep via Web Audio API */
+function playScooterHorn() {
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return;
+  try {
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.16, now + 0.015);
+    gain.gain.setValueAtTime(0.16, now + 0.2);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
+    gain.connect(ctx.destination);
+    [415, 520].forEach((freq) => {
+      const osc = ctx.createOscillator();
+      osc.type = "sawtooth";
+      osc.frequency.setValueAtTime(freq, now);
+      const lp = ctx.createBiquadFilter();
+      lp.type = "lowpass";
+      lp.frequency.value = 1400;
+      osc.connect(lp);
+      lp.connect(gain);
+      osc.start(now);
+      osc.stop(now + 0.3);
+    });
+    setTimeout(() => {
+      try { ctx.close(); } catch { /* ignore */ }
+    }, 450);
+  } catch {
+    /* ignore */
+  }
+}
+
+/** Delicate glass cup clink sound (Sip interaction) */
+function playCupClink() {
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return;
+  try {
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    [2250, 3180].forEach((freq, i) => {
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(freq, now);
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(i === 0 ? 0.065 : 0.032, now + 0.006);
+      g.gain.exponentialRampToValueAtTime(0.0008, now + (i === 0 ? 0.24 : 0.16));
+      osc.connect(g);
+      g.connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.28);
+    });
+    setTimeout(() => {
+      try { ctx.close(); } catch { /* ignore */ }
+    }, 380);
+  } catch {
+    /* ignore */
+  }
+}
+
+/** Warm soft tea pouring hush (Refill / Kettle click) */
+function playPourSound() {
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return;
+  try {
+    const ctx = new AudioCtx();
+    const len = Math.floor(ctx.sampleRate * 0.9);
+    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    const bp = ctx.createBiquadFilter();
+    bp.type = "bandpass";
+    bp.frequency.setValueAtTime(680, ctx.currentTime);
+    bp.frequency.linearRampToValueAtTime(1150, ctx.currentTime + 0.85);
+    bp.Q.value = 1.6;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.001, ctx.currentTime);
+    g.gain.linearRampToValueAtTime(0.08, ctx.currentTime + 0.1);
+    g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.88);
+    src.connect(bp);
+    bp.connect(g);
+    g.connect(ctx.destination);
+    src.start();
+    setTimeout(() => {
+      try { ctx.close(); } catch { /* ignore */ }
+    }, 1050);
+  } catch {
+    /* ignore */
+  }
+}
+
+/** Draw live digital scooter speedometer canvas */
+function drawSpeedoCanvas(canvas, kmh) {
+  const ctx = canvas.getContext("2d");
+  const w = canvas.width;
+  const h = canvas.height;
+  ctx.fillStyle = "#08121e";
+  ctx.fillRect(0, 0, w, h);
+  ctx.strokeStyle = "#38bdf8";
+  ctx.lineWidth = 4;
+  ctx.strokeRect(3, 3, w - 6, h - 6);
+  ctx.fillStyle = kmh > 30 ? "#fb923c" : "#7dd3fc";
+  ctx.font = "bold 46px monospace";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(`${Math.round(kmh)}`, w / 2 - 18, h / 2 + 2);
+  ctx.fillStyle = "#94a3b8";
+  ctx.font = "bold 16px sans-serif";
+  ctx.fillText("km/h", w / 2 + 34, h / 2 + 12);
+}
+
 export function buildChaiWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile = false, lang = "en" }) {
   const rng = makeRng(20261217);
   const S = makeShared(rng, aniso);
@@ -2549,9 +3802,15 @@ export function buildChaiWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile 
   scene.fog = new THREE.FogExp2(fogColor, LOOK.fog);
 
   /* ---------------- Sky ---------------- */
+  const skyCanvas = document.createElement("canvas");
+  skyCanvas.width = 8;
+  skyCanvas.height = 512;
+  drawSkyGradient(skyCanvas, MOODS.sunset.sky);
+  const skyTexObj = new THREE.CanvasTexture(skyCanvas);
+  skyTexObj.colorSpace = THREE.SRGBColorSpace;
   const sky = new THREE.Mesh(
     new THREE.SphereGeometry(600, 32, 16),
-    new THREE.MeshBasicMaterial({ map: skyTexture(), side: THREE.BackSide, fog: false, depthWrite: false })
+    new THREE.MeshBasicMaterial({ map: skyTexObj, side: THREE.BackSide, fog: false, depthWrite: false })
   );
   sky.userData.noPick = true;
   sky.renderOrder = -10;
@@ -2576,7 +3835,8 @@ export function buildChaiWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile 
   scene.add(sunGlow);
 
   /* ---------------- Lights ---------------- */
-  scene.add(new THREE.HemisphereLight(0xffe0b8, 0x6a5238, 0.7));
+  const hemi = new THREE.HemisphereLight(0xffe0b8, 0x6a5238, 0.55);
+  scene.add(hemi);
   const sun = new THREE.DirectionalLight(0xffc383, LOOK.sun);
   sun.position.copy(SUN_DIR).multiplyScalar(32).add(new THREE.Vector3(0.5, 0, 0.5));
   sun.target.position.set(0.5, 0, 0.5);
@@ -2592,20 +3852,22 @@ export function buildChaiWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile 
   sun.shadow.bias = -0.0003;
   sun.shadow.normalBias = 0.035;
   scene.add(sun, sun.target);
-  const rim = new THREE.DirectionalLight(0x9db8ff, 0.5);
+  const rim = new THREE.DirectionalLight(0x9db8ff, 0.38);
   rim.position.set(14, 7, 14);
   scene.add(rim);
 
-  const bulbA = new THREE.PointLight(0xffc27a, 13, 9, 2);
+  let moodBulbScale = 1.0;
+  const bulbA = new THREE.PointLight(0xffc27a, 8.5, 8.5, 2);
   bulbA.position.set(-1.3, FP + 2.2, 1.1);
-  const bulbB = new THREE.PointLight(0xffc27a, 10, 9, 2);
+  const bulbB = new THREE.PointLight(0xffc27a, 6.5, 8.5, 2);
   bulbB.position.set(1.4, FP + 2.2, 1.1);
-  const fillL = new THREE.PointLight(0xffd9a0, 6, 7, 2);
+  const fillL = new THREE.PointLight(0xffd9a0, 3.8, 6.5, 2);
   fillL.position.set(0.2, FP + 1.7, -0.7);
   scene.add(bulbA, bulbB, fillL);
   anims.push((t) => {
-    bulbA.intensity = 13 + Math.sin(t * 17) * 0.25 + Math.sin(t * 5.3) * 0.3;
-    bulbB.intensity = 10 + Math.sin(t * 13 + 2) * 0.2;
+    bulbA.intensity = (8.5 + Math.sin(t * 17) * 0.2 + Math.sin(t * 5.3) * 0.2) * moodBulbScale;
+    bulbB.intensity = (6.5 + Math.sin(t * 13 + 2) * 0.15) * moodBulbScale;
+    fillL.intensity = 3.8 * moodBulbScale;
   });
 
   /* ---------------- Ground ---------------- */
@@ -2615,16 +3877,29 @@ export function buildChaiWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile 
   dirt.receiveShadow = true;
   scene.add(dirt);
 
-  const roadTex = tiled(asphaltTexture(rng, aniso), 60, 8);
-  const road = new THREE.Mesh(new THREE.PlaneGeometry(120, 14), std(0xffffff, 0.92, { map: roadTex, bumpMap: roadTex, bumpScale: 0.5 }));
+  const roadPBR = tiledPBR(makeAsphaltPBR(rng, aniso), 60, 8);
+  const roadMat = std(0xffffff, 1.0, {
+    map: roadPBR.map,
+    normalMap: roadPBR.normalMap,
+    normalScale: new THREE.Vector2(1.15, 1.15),
+    roughnessMap: roadPBR.roughnessMap
+  });
+  const road = new THREE.Mesh(new THREE.PlaneGeometry(120, 14), roadMat);
   road.rotation.x = -Math.PI / 2;
   road.position.set(0, 0.0, 11.1);
   road.receiveShadow = true;
   scene.add(road);
 
-  const fpTexBase = footpathTexture(rng, aniso);
-  const fpTex = tiled(fpTexBase, 40, 2.8);
-  const fpTop = new THREE.Mesh(new THREE.PlaneGeometry(120, 5.6), std(0xffffff, 0.9, { map: fpTex, bumpMap: fpTex, bumpScale: 0.6 }));
+  const fpPBR = tiledPBR(makeFootpathPBR(rng, aniso), 40, 2.8);
+  const fpTop = new THREE.Mesh(
+    new THREE.PlaneGeometry(120, 5.6),
+    std(0xffffff, 1.0, {
+      map: fpPBR.map,
+      normalMap: fpPBR.normalMap,
+      normalScale: new THREE.Vector2(1.0, 1.0),
+      roughnessMap: fpPBR.roughnessMap
+    })
+  );
   fpTop.rotation.x = -Math.PI / 2;
   fpTop.position.set(0, FP + 0.001, 1.2);
   fpTop.receiveShadow = true;
@@ -2649,7 +3924,16 @@ export function buildChaiWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile 
     const fac = facadeTexture(rng, [200 + rng() * 40, 180 + rng() * 30, 140 + rng() * 40], aniso);
     const b = box(5.9, h, 8, std(0xd2c3a6, 0.95), x, h / 2, 26);
     scene.add(b);
-    const lower = new THREE.Mesh(new THREE.PlaneGeometry(5.5, 2.8), std(0xffffff, 0.7, { map: tiled(sh, 2, 1.4), metalness: 0.2 }));
+    const lower = new THREE.Mesh(
+      new THREE.PlaneGeometry(5.5, 2.8),
+      std(0xffffff, 1.0, {
+        map: tiled(sh, 2, 1.4),
+        normalMap: tiled(S.shutterMaps.normalMap, 2, 1.4),
+        normalScale: new THREE.Vector2(1.0, 1.0),
+        roughnessMap: tiled(S.shutterMaps.roughnessMap, 2, 1.4),
+        metalness: 0.48
+      })
+    );
     lower.position.set(x, 1.4, 21.98);
     lower.rotation.y = Math.PI;
     scene.add(lower);
@@ -2660,8 +3944,13 @@ export function buildChaiWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile 
   }
 
   /* ---------------- Back compound wall + city behind ---------------- */
-  const wallTexA = tiled(wallTexture(rng, [226, 200, 146], aniso), 56, 1.6);
-  const wallMat = std(0xffffff, 0.95, { map: wallTexA, bumpMap: wallTexA, bumpScale: 0.8 });
+  const wallPBR = tiledPBR(makeWallPBR(rng, [226, 200, 146], aniso), 56, 1.6);
+  const wallMat = std(0xffffff, 1.0, {
+    map: wallPBR.map,
+    normalMap: wallPBR.normalMap,
+    normalScale: new THREE.Vector2(1.2, 1.2),
+    roughnessMap: wallPBR.roughnessMap
+  });
   const capMat = std(0x8d8577, 0.95);
   const wall = new THREE.Mesh(new THREE.BoxGeometry(160, 3.2, 0.3), [capMat, capMat, capMat, capMat, wallMat, capMat]);
   wall.position.set(0, FP + 1.6, -1.75);
@@ -2703,19 +3992,20 @@ export function buildChaiWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile 
     scene.add(cyl(0.2, 0.2, 0.1, std(0x1b1b1d, 0.6), 10, b.x + 2, b.h + 1.45, b.z - 3));
   });
 
-  const tree1 = makeTree(rng, 1.35);
+  const tree1 = makeTree(rng, 1.35, S);
   tree1.userData.dynamic = true;
   tree1.position.set(-6.5, 0, -3.6);
   enableShadows(tree1);
   scene.add(tree1);
-  const tree2 = makeTree(rng, 1.1);
+  const tree2 = makeTree(rng, 1.1, S);
   tree2.userData.dynamic = true;
   tree2.position.set(8.2, 0, -3.9);
   enableShadows(tree2);
   scene.add(tree2);
+  let windBoost = 1.0;
   anims.push((t) => {
-    tree1.rotation.z = Math.sin(t * 0.7) * 0.004;
-    tree2.rotation.z = Math.sin(t * 0.6 + 1) * 0.004;
+    tree1.rotation.z = Math.sin(t * 0.7 * (rainActive ? 1.5 : 1)) * 0.006 * windBoost;
+    tree2.rotation.z = Math.sin(t * 0.6 + 1) * 0.006 * windBoost;
   });
 
   /* ---------------- Stall group (origin on the footpath surface) ---------------- */
@@ -2733,11 +4023,19 @@ export function buildChaiWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile 
   sg.add(box(6.5, 0.09, 0.09, postMat, 0, 2.47, 1.95));
   [-1.6, 0, 1.6].forEach((x) => sg.add(strut([x, 2.88, -1.5], [x, 2.46, 1.95], 0.035, S.wood, 6)));
 
-  // tin roof
-  const rustTex = tiled(rustMetalTexture(rng, aniso), 8, 3);
+  // tin roof (galvanized zinc + dielectric rust PBR)
+  const rustPBR = tiledPBR(makeRustRoofPBR(rng, aniso), 8, 3);
   const roof = new THREE.Mesh(
     corrugatedRoofGeo(6.9, 3.7, 2.96, 2.5, 0.15),
-    std(0xffffff, 0.55, { map: rustTex, metalness: 0.5, side: THREE.DoubleSide })
+    std(0xffffff, 1.0, {
+      map: rustPBR.map,
+      normalMap: rustPBR.normalMap,
+      normalScale: new THREE.Vector2(0.95, 0.95),
+      roughnessMap: rustPBR.roughnessMap,
+      metalnessMap: rustPBR.metalnessMap,
+      metalness: 1.0,
+      side: THREE.DoubleSide
+    })
   );
   roof.position.set(0, 0.0, 0.3);
   roof.castShadow = true;
@@ -2751,8 +4049,8 @@ export function buildChaiWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile 
     sg.add(r);
   });
 
-  // tarpaulin awning
-  const tarpTex = tiled(tarpTexture(rng, aniso), 3, 1);
+  // tarpaulin awning (ripstop HDPE woven PBR)
+  const tarpPBR = tiledPBR(makeTarpPBR(rng, aniso), 3, 1);
   const tarpGeo = new THREE.PlaneGeometry(7.0, 1.35, 56, 10);
   tarpGeo.rotateX(-Math.PI / 2);
   {
@@ -2764,18 +4062,44 @@ export function buildChaiWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile 
     }
     tarpGeo.computeVertexNormals();
   }
-  const tarp = new THREE.Mesh(tarpGeo, std(0xffffff, 0.45, { map: tarpTex, side: THREE.DoubleSide }));
+  const tarp = new THREE.Mesh(
+    tarpGeo,
+    new THREE.MeshPhysicalMaterial({
+      color: 0xffffff,
+      map: tarpPBR.map,
+      normalMap: tarpPBR.normalMap,
+      normalScale: new THREE.Vector2(0.85, 0.85),
+      roughnessMap: tarpPBR.roughnessMap,
+      roughness: 1.0,
+      clearcoat: 0.25,
+      clearcoatRoughness: 0.45,
+      side: THREE.DoubleSide
+    })
+  );
   tarp.position.set(0, 0, 2.15 + 0.675);
   tarp.castShadow = true;
   tarp.receiveShadow = true;
   sg.add(tarp);
   const valTex = tiled(valanceTexture(aniso), 5, 1);
-  const valance = new THREE.Mesh(new THREE.PlaneGeometry(7.0, 0.26), std(0xffffff, 0.9, { map: valTex, side: THREE.DoubleSide }));
+  const valance = new THREE.Mesh(
+    new THREE.PlaneGeometry(7.0, 0.26),
+    new THREE.MeshPhysicalMaterial({
+      color: 0xffffff,
+      map: valTex,
+      normalMap: S.fabricNormal,
+      normalScale: new THREE.Vector2(0.45, 0.45),
+      roughnessMap: S.fabricRough,
+      roughness: 1.0,
+      sheen: 0.55,
+      sheenRoughness: 0.82,
+      side: THREE.DoubleSide
+    })
+  );
   valance.userData.dynamic = true;
   valance.position.set(0, 1.91, 3.5);
   sg.add(valance);
   anims.push((t) => {
-    valance.rotation.x = Math.sin(t * 1.3) * 0.03;
+    valance.rotation.x = Math.sin(t * 1.3 * (rainActive ? 1.6 : 1)) * 0.038 * windBoost;
   });
   [-3.4, 3.4].forEach((x) => {
     sg.add(cyl(0.03, 0.03, 2.05, std(0x2d5a3a, 0.5, { metalness: 0.5 }), 8, x, 1.02, 3.5));
@@ -2822,7 +4146,7 @@ export function buildChaiWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile 
     }
     sg.add(nm);
     anims.push((t) => {
-      nm.rotation.z = Math.sin(t * 1.5) * 0.06;
+      nm.rotation.z = Math.sin(t * 1.5 * (rainActive ? 1.5 : 1)) * 0.075 * windBoost;
     });
   }
 
@@ -2856,8 +4180,8 @@ export function buildChaiWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile 
     });
     anims.push((t) => {
       strands.forEach((s, i) => {
-        s.rotation.z = Math.sin(t * 1.2 + i) * 0.035;
-        s.rotation.x = Math.sin(t * 0.9 + i * 2) * 0.03;
+        s.rotation.z = Math.sin(t * 1.2 + i) * 0.042 * windBoost;
+        s.rotation.x = Math.sin(t * 0.9 + i * 2) * 0.036 * windBoost;
       });
     });
   }
@@ -2869,12 +4193,21 @@ export function buildChaiWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile 
   const counterBody = box(cWidth, 0.95, 0.75, S.woodDark, cx, 0.475, 1.025);
   sg.add(counterBody);
   let counterTexNow = counterFrontTexture(rng, lang);
-  const counterFrontMat = std(0xffffff, 0.8, { map: counterTexNow, bumpMap: counterTexNow, bumpScale: 0.4 });
+  const counterFrontMat = new THREE.MeshPhysicalMaterial({
+    color: 0xffffff,
+    map: counterTexNow,
+    normalMap: S.counterTileMaps.normalMap,
+    normalScale: new THREE.Vector2(0.75, 0.75),
+    roughnessMap: S.counterTileMaps.roughnessMap,
+    roughness: 1.0,
+    clearcoat: 0.42,
+    clearcoatRoughness: 0.28
+  });
   const counterFront = new THREE.Mesh(new THREE.PlaneGeometry(cWidth - 0.1, 0.82), counterFrontMat);
   counterFront.userData.noMerge = true;
   counterFront.position.set(cx, 0.5, 1.403);
   sg.add(counterFront);
-  sg.add(box(cWidth + 0.14, 0.04, 0.9, std(0xb5babd, 0.38, { metalness: 0.85 }), cx, 0.97, 1.03));
+  sg.add(box(cWidth + 0.14, 0.04, 0.9, S.steel, cx, 0.97, 1.03));
   sg.add(box(cWidth + 0.1, 0.08, 0.04, S.woodDark, cx, 0.04, 1.4));
 
   // LPG cylinder + stove + kettle + pan
@@ -2887,10 +4220,76 @@ export function buildChaiWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile 
   const kettle = makeKettle(S);
   kettle.position.set(-2.2, TOP + 0.1, 0.92);
   kettle.rotation.y = 0.5;
+  kettle.traverse((o) => {
+    o.userData.hotspot = "kettle";
+  });
   sg.add(kettle);
   const pan = makePan(S);
   pan.position.set(-1.8, TOP + 0.1, 0.92);
+  pan.traverse((o) => {
+    o.userData.hotspot = "kettle";
+  });
   sg.add(pan);
+
+  // Live pouring chai stream (triggered on +1 Chai or clicking kettle/pan)
+  let pourTimer = 0;
+  const pourGlass = makeChaiGlass(S, true);
+  pourGlass.position.set(-1.95, TOP + 0.01, 1.14);
+  pourGlass.visible = false;
+  sg.add(pourGlass);
+  const pourCurve = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(-1.98, TOP + 0.37, 1.07),
+    new THREE.Vector3(-1.96, TOP + 0.25, 1.12),
+    new THREE.Vector3(-1.95, TOP + 0.11, 1.14)
+  ]);
+  const pourStream = new THREE.Mesh(
+    new THREE.TubeGeometry(pourCurve, 14, 0.012, 8, false),
+    new THREE.MeshPhysicalMaterial({ color: 0xc9762e, roughness: 0.15, clearcoat: 0.9, emissive: 0x3b1a04, emissiveIntensity: 0.4, transparent: true, opacity: 0.92 })
+  );
+  pourStream.userData.dynamic = true;
+  pourStream.visible = false;
+  sg.add(pourStream);
+  const pourSplash = new THREE.Mesh(
+    new THREE.TorusGeometry(0.03, 0.004, 6, 16),
+    std(0xf3d4a0, 0.3, { transparent: true, opacity: 0.8 })
+  );
+  pourSplash.rotation.x = Math.PI / 2;
+  pourSplash.position.set(-1.95, TOP + 0.09, 1.14);
+  pourSplash.visible = false;
+  sg.add(pourSplash);
+
+  // Extra authentic Tapri props: UPI/QR Standee, Khari/Maskabun/Gathiya Showcase, Live Wall Clock, Fairy Lights, Neon CHAI Sign
+  const qrStand = makeQRStandee(S);
+  qrStand.position.set(1.52, TOP, 1.24);
+  qrStand.rotation.y = -0.22;
+  sg.add(qrStand);
+
+  const showcase = makeSnackShowcase(S, rng);
+  showcase.position.set(0.14, TOP, 0.78);
+  showcase.traverse((o) => {
+    o.userData.hotspot = "khari";
+  });
+  sg.add(showcase);
+
+  const wallClock = makeWallClock(S);
+  wallClock.group.position.set(0.35, 2.38, -1.56);
+  sg.add(wallClock.group);
+
+  const fairy = makeFairyLights(S, -3.12, 3.12, 2.45, 2.15, 21);
+  sg.add(fairy.group);
+
+  const neonChai = makeNeonChaiSign();
+  neonChai.group.position.set(2.55, 2.45, 2.08);
+  neonChai.group.rotation.y = -0.05;
+  sg.add(neonChai.group);
+
+  // Flying birds & rain system
+  const birds = makeFlyingBirds(rng, mobile ? 4 : 8);
+  scene.add(birds.group);
+
+  const rainSys = makeRainSystem(rng, mobile ? 220 : 480);
+  scene.add(rainSys.lines);
+  let rainActive = false;
   {
     const pts = [
       [-2.9, 0.62, 0.9],
@@ -2930,9 +4329,9 @@ export function buildChaiWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile 
     gl.position.set(x, 0.025, z);
     tray.add(gl);
   });
-  tray.position.set(0.25, TOP, 0.95);
+  tray.position.set(0.22, TOP, 1.2);
   sg.add(tray);
-  const trayGlowSteam = makeSteam(sg, S.steam, [0.25, TOP + 0.14, 0.95], { count: 4, rise: 0.3, size: 0.11, speed: 0.28, opacity: 0.25 });
+  const trayGlowSteam = makeSteam(sg, S.steam, [0.22, TOP + 0.14, 1.2], { count: 4, rise: 0.3, size: 0.11, speed: 0.28, opacity: 0.25 });
 
   [
     [0.72, 0xc1272d, 0xd7a257],
@@ -3113,23 +4512,42 @@ export function buildChaiWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile 
     });
   }
 
-  // water matka on iron stand
+  // water matka on iron stand + natural potted plant with marigold blossoms
   const matka = makeMatka(S);
   matka.position.set(2.6, 0, -0.6);
   matka.scale.setScalar(0.95);
   sg.add(matka);
+  const planter = makePlanter(S, rng);
+  planter.position.set(3.45, 0, 1.45);
+  sg.add(planter);
+  const planter2 = makePlanter(S, rng);
+  planter2.scale.setScalar(0.82);
+  planter2.position.set(-3.45, 0, 1.6);
+  sg.add(planter2);
 
   /* ---------------- Seating & street furniture ---------------- */
   const bench = makeBench(S, 1.6);
   bench.position.set(2.3, 0, 2.7);
+  bench.traverse((o) => {
+    o.userData.hotspot = "seat";
+    o.userData.seat = { x: 2.55, z: 2.72, yaw: 0.48, y: 1.08 };
+  });
   sg.add(bench);
   const stool = makeStool(S, 0xc1272d);
   stool.position.set(-2.6, 0, 3.0);
   stool.rotation.y = 0.4;
+  stool.traverse((o) => {
+    o.userData.hotspot = "seat";
+    o.userData.seat = { x: -2.6, z: 3.0, yaw: -0.35, y: 1.06 };
+  });
   sg.add(stool);
   const chair = makePlasticChair(S, 0x2a63b5);
   chair.position.set(-1.7, 0, 3.0);
   chair.rotation.y = 3.4;
+  chair.traverse((o) => {
+    o.userData.hotspot = "seat";
+    o.userData.seat = { x: -1.7, z: 3.0, yaw: 0.12, y: 1.1 };
+  });
   sg.add(chair);
   const bin = makeDustbin(S);
   bin.position.set(3.0, 0, -1.2);
@@ -3141,6 +4559,7 @@ export function buildChaiWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile 
     pat.add(box(1.04, 0.98, 0.05, S.woodDark, 0, 1.4, 0));
     const board = new THREE.Mesh(new THREE.PlaneGeometry(0.95, 0.89), std(0xffffff, 0.8, { map: patiyuTex, emissive: 0xffffff, emissiveMap: patiyuTex, emissiveIntensity: 0.12 }));
     board.userData.noMerge = true;
+    board.userData.hotspot = "patiyu";
     board.position.set(0, 1.4, 0.03);
     pat.add(board);
     [-0.4, 0.4].forEach((x) => {
@@ -3167,41 +4586,13 @@ export function buildChaiWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile 
     sg.add(outer);
   }
 
-  // spare plastic chair & stool on the right + a stray dog
+  // spare plastic chair on the right
   const chair2 = makePlasticChair(S, 0x2f9a54);
   chair2.position.set(4.6, 0, 1.4);
   chair2.rotation.y = 0.6;
   sg.add(chair2);
 
-  const dog = makeDog(S);
-  dog.userData.dynamic = true;
-  dog.position.set(5.6, 0, 2.6);
-  dog.rotation.y = 2.5;
-  sg.add(dog);
-  anims.push((t) => {
-    const b = dog.userData.body;
-    b.scale.y = 0.8 + Math.sin(t * 1.6) * 0.025;
-  });
-
-  // used kulhads lying around, tea stains
-  for (let i = 0; i < 7; i++) {
-    const kh = makeKulhad(S);
-    kh.position.set(-2 + rng() * 6.4, 0.035, 3.4 + rng() * 0.5);
-    kh.rotation.set(Math.PI / 2 + (rng() - 0.5) * 0.6, rng() * 3, rng() * 3);
-    sg.add(kh);
-  }
-
-  // puddle at road edge
-  {
-    const pd = new THREE.Mesh(
-      new THREE.CircleGeometry(0.8, 28),
-      new THREE.MeshStandardMaterial({ color: 0x18181a, roughness: 0.04, metalness: 0.0, transparent: true, opacity: 0.8 })
-    );
-    pd.rotation.x = -Math.PI / 2;
-    pd.scale.set(2.2, 1, 1);
-    pd.position.set(1.4, -FP + 0.012, 4.7);
-    sg.add(pd);
-  }
+  // Street kept clean (no discarded kulhads or dirty road puddle)
 
   // crows
   const crow1 = makeCrow(S);
@@ -3287,7 +4678,29 @@ export function buildChaiWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile 
   officeMan.userData.armL.sh.rotation.set(-0.75, 0, 0.1);
   officeMan.userData.armL.el.rotation.set(-0.35, 0, 0);
 
-  // sip pose solved numerically so the glass meets the lips
+  // Dynamic Rush-Hour extra customers (visible in Day & Sunset, quiet at Night)
+  const rushCrowd = new THREE.Group();
+  rushCrowd.userData.dynamic = true;
+  const rush1 = createPerson({ skin: 0xa96f48, shirt: 0x3f7a5c, lower: 0x2d323c, scale: 0.92, moustache: true, hair: 0x15110d }, S);
+  rush1.position.set(0.85, 0, 2.02);
+  rush1.rotation.y = -2.85;
+  restPose(rush1, false);
+  const rush2 = createPerson({ skin: 0xb67a52, shirt: 0xd97a46, lower: 0x343840, scale: 0.9, moustache: false, hair: 0x1a1410 }, S);
+  rush2.position.set(-2.15, 0, 2.08);
+  rush2.rotation.y = 2.65;
+  restPose(rush2, false);
+  rushCrowd.add(rush1, rush2);
+  sg.add(rushCrowd);
+  let vendorGreet = false;
+  anims.push((t) => {
+    rush1.userData.head.rotation.y = Math.sin(t * 0.6) * 0.25;
+    rush2.userData.head.rotation.y = Math.cos(t * 0.5 + 1) * 0.22;
+    if (vendorGreet) {
+      vendor.userData.head.rotation.y += (0.35 - vendor.userData.head.rotation.y) * 0.1;
+      vArmL.sh.rotation.set(-0.9 + Math.sin(t * 5.2) * 0.12, 0.25, 0.28);
+      vArmL.el.rotation.set(-1.1, 0, 0);
+    }
+  });
   const SIP_D = { sh: [-0.862, -0.489, -1.389], el: [-2.192, 0.28, 0] };
   const SIP_O = { sh: [-1.317, -0.705, -0.773], el: [-2.195, 0.431, 0] };
   const REST_D = { sh: [-0.25, 0, -0.1], el: [-0.9, 0, 0] };
@@ -3372,7 +4785,24 @@ export function buildChaiWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile 
   const incenseUpd = incense;
   const update = (t, dt, reduced) => {
     for (const a of anims) a(t, dt);
+    wallClock.updateClock();
+    // Live chai pour animation
+    if (pourTimer > 0) {
+      pourTimer = Math.max(0, pourTimer - dt);
+      const active = pourTimer > 0;
+      pourGlass.visible = active;
+      pourStream.visible = active;
+      pourSplash.visible = active;
+      if (active) {
+        const pulse = 0.85 + Math.sin(t * 28) * 0.15;
+        pourStream.scale.set(pulse, 1, pulse);
+        const rip = 0.7 + ((t * 3.5) % 1) * 0.9;
+        pourSplash.scale.set(rip, rip, 1);
+      }
+    }
     if (reduced) return;
+    birds.updateBirds(t, dt);
+    rainSys.updateRain(dt, rainActive);
     stirSteam(t);
     kettleSteam(t);
     trayGlowSteam(t);
@@ -3391,10 +4821,61 @@ export function buildChaiWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile 
     p.needsUpdate = true;
   };
 
+  const setMood = (mode) => {
+    const m = MOODS[mode] || MOODS.sunset;
+    drawSkyGradient(skyCanvas, m.sky);
+    skyTexObj.needsUpdate = true;
+    scene.fog.color.setHex(m.fog);
+    scene.fog.density = rainActive ? m.fogDensity * 1.25 : m.fogDensity;
+    hemi.color.setHex(m.hemiSky);
+    hemi.groundColor.setHex(m.hemiGround);
+    hemi.intensity = m.hemiInt;
+    sun.color.setHex(m.sunColor);
+    sun.intensity = rainActive ? m.sunInt * 0.65 : m.sunInt;
+    rim.intensity = m.rimInt;
+    moodBulbScale = m.bulbScale;
+    sunGlow.material.opacity = rainActive ? m.sunGlowOp * 0.35 : m.sunGlowOp;
+    fairy.mats.forEach((fm) => (fm.emissiveIntensity = m.fairyInt));
+    neonChai.mat.emissiveIntensity = m.neonInt;
+    // Rush hour crowd: busy during Day & Sunset, quiet at Night
+    rushCrowd.visible = mode !== "night";
+    return m.exposure;
+  };
+
+  const setVendorGreet = (on) => {
+    vendorGreet = Boolean(on);
+    if (!vendorGreet) {
+      vArmL.sh.rotation.set(-0.45, 0, 0.12);
+      vArmL.el.rotation.set(-1.45, 0, 0);
+    }
+  };
+
+  const setRain = (on, currentMood = "sunset") => {
+    rainActive = Boolean(on);
+    windBoost = rainActive ? 2.4 : 1.0;
+    rainSys.lines.visible = rainActive;
+    // Slight wet tarmac sheen while raining
+    if (rainActive) {
+      roadMat.roughness = 0.52;
+      roadMat.roughnessMap = null;
+    } else {
+      roadMat.roughness = 1.0;
+      roadMat.roughnessMap = roadPBR.roughnessMap;
+    }
+    roadMat.needsUpdate = true;
+    return setMood(currentMood);
+  };
+
+  const triggerPour = () => {
+    pourTimer = 1.8;
+    pourGlass.visible = true;
+    pourStream.visible = true;
+    pourSplash.visible = true;
+  };
+
   const setLang = (l) => {
     const nt = counterFrontTexture(rng, l);
     counterFrontMat.map = nt;
-    counterFrontMat.bumpMap = nt;
     counterFrontMat.needsUpdate = true;
     counterTexNow.dispose();
     counterTexNow = nt;
@@ -3405,7 +4886,7 @@ export function buildChaiWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile 
       if (o.geometry) o.geometry.dispose();
       const ms = o.material ? (Array.isArray(o.material) ? o.material : [o.material]) : [];
       ms.forEach((m) => {
-        ["map", "bumpMap", "emissiveMap"].forEach((k) => {
+        ["map", "bumpMap", "normalMap", "roughnessMap", "metalnessMap", "aoMap", "emissiveMap"].forEach((k) => {
           if (m[k] && m[k] !== signTex && m[k] !== patiyuTex && m[k] !== menuTex) m[k].dispose();
         });
         m.dispose();
@@ -3413,7 +4894,7 @@ export function buildChaiWorld({ signTex, patiyuTex, menuTex, aniso = 4, mobile 
     });
   };
 
-  return { scene, update, setLang, dispose, debug: { neighbours: neighbourDebug, vendor, ladle, pan, driver, dGlass, officeMan, oGlass, vGlass, kettle, bench, sg } };
+  return { scene, update, setLang, setMood, setRain, setVendorGreet, triggerPour, dispose, debug: { neighbours: neighbourDebug, vendor, ladle, pan, driver, dGlass, officeMan, oGlass, vGlass, kettle, bench, sg } };
 }
 
 export const buildStallWorld = buildChaiWorld;
@@ -3424,6 +4905,8 @@ export const buildStallWorld = buildChaiWorld;
 
 const PRESET_BUTTONS = [
   { id: "stall", en: "Full Stall", gu: "આખો સ્ટોલ" },
+  { id: "customer", en: "Customer (FPP)", gu: "કસ્ટમર વ્યૂ" },
+  { id: "ride", en: "Scooter Ride", gu: "સ્કૂટર રાઈડ" },
   { id: "counter", en: "Chai Counter", gu: "ચા કાઉન્ટર" },
   { id: "patiyu", en: "Tally Board", gu: "હિસાબ બોર્ડ" },
   { id: "market", en: "Market Row", gu: "બજાર" },
@@ -3490,9 +4973,90 @@ export default function TeaStallScene3D({
   const [webglSupported, setWebglSupported] = useState(() => isWebGLAvailable());
   const [activePreset, setActivePreset] = useState("stall");
   const [autoRotate, setAutoRotate] = useState(true);
+  const [mood, setMood] = useState("sunset"); // "day" | "sunset" | "night"
+  const [rain, setRain] = useState(false);
+  const [soundOn, setSoundOn] = useState(false);
+  const soundOnRef = useRef(false);
+  soundOnRef.current = soundOn;
   const [isFs, setIsFs] = useState(false);
   const [pseudoFs, setPseudoFs] = useState(false);
   const [hintVisible, setHintVisible] = useState(true);
+  const rendererRef = useRef(null);
+  const audioRef = useRef(null);
+  const prevTotalRef = useRef(todayMorning + todayAfternoon);
+  const moodRef = useRef(mood);
+  moodRef.current = mood;
+  const fppRef = useRef(false);
+  const rideRef = useRef(false);
+  const fppStateRef = useRef({ x: 0.35, z: 3.15, yaw: 0.38, pitch: -0.06, bob: 0, seated: false, seatY: 1.08 });
+  const rideStateRef = useRef({ x: -16, yaw: -0.25, pitch: -0.04, speed: 4.2 });
+  const sipAnimRef = useRef(0);
+  const khariAnimRef = useRef(0);
+  const teaLevelRef = useRef(1.0);
+  const keysRef = useRef({ w: false, s: false, a: false, d: false });
+  const [isSeated, setIsSeated] = useState(false);
+  const [teaLevel, setTeaLevel] = useState(1.0);
+  const [hasKhari, setHasKhari] = useState(false);
+  const hasKhariRef = useRef(false);
+  const [vendorGreeting, setVendorGreeting] = useState(false);
+  const vendorGreetRef = useRef(false);
+  const onOpenContactsRef = useRef(onOpenContacts);
+  onOpenContactsRef.current = onOpenContacts;
+  const onSwitchToEntryRef = useRef(onSwitchToEntry);
+  onSwitchToEntryRef.current = onSwitchToEntry;
+
+  // Trigger live tea pour animation whenever a new cup is added
+  useEffect(() => {
+    const total = todayMorning + todayAfternoon;
+    if (total > prevTotalRef.current && worldRef.current?.triggerPour) {
+      worldRef.current.triggerPour();
+    }
+    prevTotalRef.current = total;
+  }, [todayMorning, todayAfternoon]);
+
+  // Apply Day / Sunset / Night mood smoothly
+  useEffect(() => {
+    if (worldRef.current?.setMood) {
+      const exp = worldRef.current.setMood(mood);
+      if (rendererRef.current) rendererRef.current.toneMappingExposure = exp;
+    }
+  }, [mood]);
+
+  // Apply Rain / Monsoon mood & wet road sheen
+  useEffect(() => {
+    if (worldRef.current?.setRain) {
+      const exp = worldRef.current.setRain(rain, moodRef.current);
+      if (rendererRef.current) rendererRef.current.toneMappingExposure = exp;
+    }
+    if (audioRef.current) audioRef.current.setRain(rain);
+  }, [rain]);
+
+  // Optional cozy ambient sound (default OFF, Web Audio API)
+  useEffect(() => {
+    if (soundOn) {
+      if (!audioRef.current) {
+        audioRef.current = createAmbientAudio();
+      }
+      audioRef.current?.setRain(rain);
+    } else if (audioRef.current) {
+      audioRef.current.stop();
+      audioRef.current = null;
+    }
+    return undefined;
+  }, [soundOn, rain]);
+
+  useEffect(() => {
+    return () => {
+      if (audioRef.current) {
+        audioRef.current.stop();
+        audioRef.current = null;
+      }
+    };
+  }, []);
+
+  const cycleMood = () => {
+    setMood((m) => (m === "sunset" ? "night" : m === "night" ? "day" : "sunset"));
+  };
 
   useEffect(() => {
     if (signboardCanvasRef.current && signboardTexRef.current) {
@@ -3532,10 +5096,84 @@ export default function TeaStallScene3D({
     autoRotateRef.current = autoRotate;
   }, [autoRotate]);
 
+  const triggerKhariDunk = () => {
+    if (!hasKhariRef.current) {
+      hasKhariRef.current = true;
+      setHasKhari(true);
+    }
+    khariAnimRef.current = 1.0;
+  };
+
   const selectPreset = (key) => {
     setActivePreset(key);
     presetKeyRef.current = key;
-    flightRef.current = fitPreset(CAMERA_PRESETS[key], aspectRef.current);
+    if (key === "customer") {
+      fppRef.current = true;
+      rideRef.current = false;
+      flightRef.current = null;
+      fppStateRef.current = { x: 0.35, z: 3.15, yaw: 0.38, pitch: -0.06, bob: 0, seated: false, seatY: 1.08 };
+      setIsSeated(false);
+      setHintVisible(true);
+    } else if (key === "ride") {
+      fppRef.current = false;
+      rideRef.current = true;
+      flightRef.current = null;
+      rideStateRef.current = { x: -18, yaw: -0.28, pitch: -0.03, speed: 4.2 };
+      setIsSeated(false);
+      setVendorGreeting(false);
+      vendorGreetRef.current = false;
+      worldRef.current?.setVendorGreet?.(false);
+      keysRef.current = { w: false, s: false, a: false, d: false };
+      setHintVisible(true);
+    } else {
+      fppRef.current = false;
+      rideRef.current = false;
+      setIsSeated(false);
+      setVendorGreeting(false);
+      vendorGreetRef.current = false;
+      worldRef.current?.setVendorGreet?.(false);
+      keysRef.current = { w: false, s: false, a: false, d: false };
+      flightRef.current = fitPreset(CAMERA_PRESETS[key], aspectRef.current);
+    }
+  };
+
+  const triggerSip = () => {
+    if (teaLevelRef.current <= 0.05) {
+      // Refill from stall kettle + trigger live pour!
+      teaLevelRef.current = 1.0;
+      setTeaLevel(1.0);
+      worldRef.current?.triggerPour?.();
+      if (soundOnRef.current) playPourSound();
+      return;
+    }
+    sipAnimRef.current = 1.0;
+    if (soundOnRef.current) playCupClink();
+    const next = Math.max(0, Number((teaLevelRef.current - 0.25).toFixed(2)));
+    teaLevelRef.current = next;
+    setTeaLevel(next);
+  };
+
+  const toggleSit = () => {
+    if (!fppRef.current) return;
+    const st = fppStateRef.current;
+    if (st.seated) {
+      st.seated = false;
+      st.z = Math.max(st.z, 3.15);
+      setIsSeated(false);
+    } else {
+      // Sit neatly on the tapri bench overlooking the street & counter
+      st.seated = true;
+      st.x = 2.55;
+      st.z = 2.72;
+      st.yaw = 0.55;
+      st.pitch = -0.05;
+      st.seatY = 1.08;
+      setIsSeated(true);
+    }
+  };
+
+  const setMoveKey = (k, val) => {
+    keysRef.current[k] = val;
   };
 
   /* ---------- full screen (native API, with a CSS fallback for iPhone Safari) ---------- */
@@ -3606,14 +5244,10 @@ export default function TeaStallScene3D({
 
     let renderer;
     try {
-      renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+      renderer = createResilientRenderer();
     } catch {
-      try {
-        renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: "default" });
-      } catch {
-        setWebglSupported(false);
-        return undefined;
-      }
+      setWebglSupported(false);
+      return undefined;
     }
     const dpr = Math.min(window.devicePixelRatio || 1, coarse ? 1.5 : 2);
     renderer.setPixelRatio(dpr);
@@ -3623,6 +5257,7 @@ export default function TeaStallScene3D({
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = LOOK.exposure;
     renderer.outputColorSpace = THREE.SRGBColorSpace;
+    rendererRef.current = renderer;
     container.appendChild(renderer.domElement);
     renderer.domElement.style.touchAction = "none";
 
@@ -3707,6 +5342,101 @@ export default function TeaStallScene3D({
     camera.position.set(14, 5, 15); // intro: fly in to the stall
     flightRef.current = fitPreset(CAMERA_PRESETS.stall, aspectRef.current);
 
+    // First-person held cutting chai glass (visible only in Customer / FPP view)
+    const handGlass = new THREE.Group();
+    handGlass.visible = false;
+    const hgShell = lathe(
+      [
+        [0, 0],
+        [0.024, 0],
+        [0.026, 0.008],
+        [0.032, 0.05],
+        [0.036, 0.088]
+      ],
+      new THREE.MeshPhysicalMaterial({ color: 0xeaf5ff, roughness: 0.08, ior: 1.5, transparent: true, opacity: 0.34, side: THREE.DoubleSide, depthWrite: false }),
+      20
+    );
+    const hgTea = lathe(
+      [
+        [0, 0.01],
+        [0.024, 0.01],
+        [0.031, 0.062],
+        [0, 0.062]
+      ],
+      std(0xb86424, 0.25, { emissive: 0x381704, emissiveIntensity: 0.35 }),
+      20
+    );
+    const hgFoam = cyl(0.0305, 0.0305, 0.005, std(0xe8cba0, 0.85), 18, 0, 0.063, 0);
+    handGlass.add(hgShell, hgTea, hgFoam);
+    handGlass.scale.setScalar(1.35);
+    handGlass.position.set(0.19, -0.18, -0.44);
+    handGlass.rotation.set(0.08, -0.2, 0.08);
+    camera.add(handGlass);
+
+    // First-person scooter handlebar silhouette (visible only in Scooter Ride mode)
+    const rideBar = new THREE.Group();
+    rideBar.visible = false;
+    const barM = std(0x1f2328, 0.45, { metalness: 0.55 });
+    const gripM = std(0x111214, 0.9);
+    rideBar.add(strut([-0.24, -0.18, -0.38], [0.24, -0.18, -0.38], 0.012, barM, 8));
+    rideBar.add(strut([-0.32, -0.18, -0.35], [-0.2, -0.18, -0.38], 0.017, gripM, 8));
+    rideBar.add(strut([0.2, -0.18, -0.38], [0.32, -0.18, -0.35], 0.017, gripM, 8));
+    rideBar.add(box(0.12, 0.055, 0.04, std(0x1c1f24, 0.4), 0, -0.19, -0.39));
+    // Live speedometer display + chrome side mirrors on scooter handlebar
+    const speedoCanvas = document.createElement("canvas");
+    speedoCanvas.width = 160;
+    speedoCanvas.height = 72;
+    drawSpeedoCanvas(speedoCanvas, 22);
+    const speedoTex = new THREE.CanvasTexture(speedoCanvas);
+    speedoTex.colorSpace = THREE.SRGBColorSpace;
+    const speedoScreen = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.088, 0.038),
+      new THREE.MeshBasicMaterial({ map: speedoTex })
+    );
+    speedoScreen.position.set(0, -0.185, -0.366);
+    rideBar.add(speedoScreen);
+    // Chrome side mirrors (left & right)
+    const mirrorM = metal(0xe2e8f0, 0.06, 0.96, { envMapIntensity: 1.5 });
+    [-1, 1].forEach((sx) => {
+      rideBar.add(strut([sx * 0.2, -0.18, -0.37], [sx * 0.26, -0.11, -0.35], 0.005, barM, 6));
+      const mRing = cyl(0.032, 0.032, 0.008, barM, 14, sx * 0.27, -0.105, -0.35);
+      mRing.rotation.x = Math.PI / 2;
+      const mGlass = new THREE.Mesh(new THREE.CircleGeometry(0.028, 14), mirrorM);
+      mGlass.position.set(sx * 0.27, -0.105, -0.345);
+      rideBar.add(mRing, mGlass);
+    });
+    let lastSpeedoVal = -1;
+    camera.add(rideBar);
+
+    // First-person crispy Khari puff held in left hand (dunks into cutting chai!)
+    const handKhari = new THREE.Group();
+    handKhari.visible = false;
+    const khariBody = box(0.078, 0.036, 0.048, std(0xd99b44, 0.72), 0, 0, 0);
+    const khariLayer = box(0.08, 0.01, 0.05, std(0xf2cf8a, 0.78), 0, 0.008, 0);
+    handKhari.add(khariBody, khariLayer);
+    handKhari.position.set(-0.2, -0.17, -0.42);
+    handKhari.rotation.set(0.15, 0.35, -0.18);
+    camera.add(handKhari);
+
+    scene.add(camera);
+
+    // Clean color-science grading pass (no UnrealBloomPass glare bleeding on metal/jars)
+    let composer = null;
+    if (!coarse) {
+      try {
+        composer = new EffectComposer(renderer);
+        composer.setPixelRatio(dpr);
+        composer.setSize(width, height);
+        composer.addPass(new RenderPass(scene, camera));
+        const gradePass = new ShaderPass(CINEMATIC_GRADE_SHADER);
+        composer.addPass(gradePass);
+        composer.addPass(new OutputPass());
+      } catch {
+        if (composer) composer.dispose();
+        composer = null;
+      }
+    }
+
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.target.set(2, 1.6, 2);
     camera.lookAt(controls.target);
@@ -3768,21 +5498,123 @@ export default function TeaStallScene3D({
       presetKeyRef.current = "free";
       setActivePreset(null);
     };
+    let fppDragging = false;
+    let fppPrev = { x: 0, y: 0 };
     const onPointerDown = (e) => {
       downPt = { x: e.clientX, y: e.clientY };
-    };
-    const onPointerUp = (e) => {
-      if (Math.hypot(e.clientX - downPt.x, e.clientY - downPt.y) > 8) return;
-      const now = performance.now();
-      if (now - lastTap.t < 340 && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 26) {
-        lastTap.t = 0;
-        focusAt(e.clientX, e.clientY);
-      } else {
-        lastTap = { t: now, x: e.clientX, y: e.clientY };
+      if (fppRef.current || rideRef.current) {
+        fppDragging = true;
+        fppPrev = { x: e.clientX, y: e.clientY };
+        dismissHint();
       }
     };
+    const onPointerMove = (e) => {
+      if ((!fppRef.current && !rideRef.current) || !fppDragging) return;
+      const dx = e.clientX - fppPrev.x;
+      const dy = e.clientY - fppPrev.y;
+      fppPrev = { x: e.clientX, y: e.clientY };
+      if (rideRef.current) {
+        rideStateRef.current.yaw = THREE.MathUtils.clamp(rideStateRef.current.yaw - dx * 0.004, -1.65, 1.15);
+        rideStateRef.current.pitch = THREE.MathUtils.clamp(rideStateRef.current.pitch - dy * 0.0035, -0.55, 0.55);
+      } else {
+        const st = fppStateRef.current;
+        st.yaw -= dx * 0.0045;
+        st.pitch = THREE.MathUtils.clamp(st.pitch - dy * 0.0038, -0.72, 0.72);
+      }
+    };
+    const onPointerUp = (e) => {
+      fppDragging = false;
+      if (Math.hypot(e.clientX - downPt.x, e.clientY - downPt.y) > 8) return;
+      const now = performance.now();
+      if (!fppRef.current && !rideRef.current && now - lastTap.t < 340 && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 26) {
+        lastTap.t = 0;
+        focusAt(e.clientX, e.clientY);
+        return;
+      }
+      lastTap = { t: now, x: e.clientX, y: e.clientY };
+      // Check clickable interactive hotspots (patiyu / qr / kettle / seat / khari)
+      const rect = renderer.domElement.getBoundingClientRect();
+      ndc.set(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
+      raycaster.setFromCamera(ndc, camera);
+      const hit = raycaster.intersectObjects(scene.children, true).find((h) => h.object.userData?.hotspot && h.distance < 35);
+      if (hit) {
+        const hs = hit.object.userData.hotspot;
+        if (hs === "kettle") {
+          world.triggerPour();
+          if (soundOnRef.current) playPourSound();
+          if (fppRef.current) {
+            teaLevelRef.current = 1.0;
+            setTeaLevel(1.0);
+          }
+        } else if (hs === "patiyu") onSwitchToEntryRef.current?.();
+        else if (hs === "qr") onOpenContactsRef.current?.();
+        else if (hs === "khari") {
+          hasKhariRef.current = true;
+          setHasKhari(true);
+          khariAnimRef.current = 1.0;
+        } else if (hs === "seat" && fppRef.current && hit.object.userData.seat) {
+          const seat = hit.object.userData.seat;
+          fppStateRef.current.seated = true;
+          fppStateRef.current.x = seat.x;
+          fppStateRef.current.z = seat.z;
+          fppStateRef.current.yaw = seat.yaw;
+          fppStateRef.current.seatY = seat.y;
+          fppStateRef.current.pitch = -0.05;
+          setIsSeated(true);
+        }
+      }
+    };
+    const onKeyDown = (e) => {
+      const k = e.key.toLowerCase();
+      if (rideRef.current) {
+        if (k === "h") {
+          playScooterHorn();
+          return;
+        }
+        if (k === "w" || e.key === "ArrowUp") keysRef.current.w = true;
+        if (k === "s" || e.key === "ArrowDown") keysRef.current.s = true;
+        return;
+      }
+      if (!fppRef.current) return;
+      if (k === "k") {
+        hasKhariRef.current = true;
+        setHasKhari(true);
+        khariAnimRef.current = 1.0;
+        return;
+      }
+      if (k === "e" || k === " ") {
+        e.preventDefault();
+        if (teaLevelRef.current <= 0.05) {
+          teaLevelRef.current = 1.0;
+          setTeaLevel(1.0);
+          world.triggerPour();
+          if (soundOnRef.current) playPourSound();
+        } else {
+          sipAnimRef.current = 1.0;
+          if (soundOnRef.current) playCupClink();
+          const next = Math.max(0, Number((teaLevelRef.current - 0.25).toFixed(2)));
+          teaLevelRef.current = next;
+          setTeaLevel(next);
+        }
+        return;
+      }
+      if (k === "w" || e.key === "ArrowUp") keysRef.current.w = true;
+      if (k === "s" || e.key === "ArrowDown") keysRef.current.s = true;
+      if (k === "a" || e.key === "ArrowLeft") keysRef.current.a = true;
+      if (k === "d" || e.key === "ArrowRight") keysRef.current.d = true;
+    };
+    const onKeyUp = (e) => {
+      const k = e.key.toLowerCase();
+      if (k === "w" || e.key === "ArrowUp") keysRef.current.w = false;
+      if (k === "s" || e.key === "ArrowDown") keysRef.current.s = false;
+      if (k === "a" || e.key === "ArrowLeft") keysRef.current.a = false;
+      if (k === "d" || e.key === "ArrowRight") keysRef.current.d = false;
+    };
     renderer.domElement.addEventListener("pointerdown", onPointerDown);
-    renderer.domElement.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
 
     const resizeObserver = new ResizeObserver((entries) => {
       for (const entry of entries) {
@@ -3793,6 +5625,7 @@ export default function TeaStallScene3D({
           aspectRef.current = w / h;
           camera.updateProjectionMatrix();
           renderer.setSize(w, h);
+          if (composer) composer.setSize(w, h);
         }
       }
     });
@@ -3820,41 +5653,136 @@ export default function TeaStallScene3D({
       const t = clock.getElapsedTime();
 
       const f = flightRef.current;
-      if (f) {
-        tmpA.set(f.pos[0], f.pos[1], f.pos[2]);
-        tmpB.set(f.target[0], f.target[1], f.target[2]);
-        const k = 1 - Math.exp(-dt * 3.2);
-        camera.position.lerp(tmpA, k);
-        controls.target.lerp(tmpB, k);
-        if (camera.position.distanceTo(tmpA) < 0.05 && controls.target.distanceTo(tmpB) < 0.05) flightRef.current = null;
+      if (rideRef.current) {
+        controls.enabled = false;
+        handGlass.visible = false;
+        handKhari.visible = false;
+        rideBar.visible = true;
+        const rs = rideStateRef.current;
+        // W = Accelerate, S = Brake / Stop
+        const targetSpeed = keysRef.current.s ? 0 : keysRef.current.w ? 7.8 : 4.2;
+        rs.speed += (targetSpeed - rs.speed) * Math.min(1, dt * 3.5);
+        rs.x += rs.speed * dt;
+        if (rs.x > 22) rs.x = -22;
+        const vib = rs.speed > 0.2 ? Math.sin(t * 26) * 0.004 : 0;
+        camera.position.set(rs.x, 1.32 + vib, 7.15);
+        camera.rotation.order = "YXZ";
+        camera.rotation.set(rs.pitch, rs.yaw - Math.PI / 2, rs.speed > 0.2 ? Math.sin(t * 1.4) * 0.01 : 0);
+        rideBar.position.y = vib * 1.6;
+        // Update live digital speedometer (0 - 40 km/h)
+        const kmh = Math.round(rs.speed * 5.1);
+        if (kmh !== lastSpeedoVal) {
+          lastSpeedoVal = kmh;
+          drawSpeedoCanvas(speedoCanvas, kmh);
+          speedoTex.needsUpdate = true;
+        }
+      } else if (fppRef.current) {
+        controls.enabled = false;
+        rideBar.visible = false;
+        handGlass.visible = true;
+        handKhari.visible = hasKhariRef.current;
+        const st = fppStateRef.current;
+        const keys = keysRef.current;
+        const fwd = (keys.w ? 1 : 0) - (keys.s ? 1 : 0);
+        const side = (keys.d ? 1 : 0) - (keys.a ? 1 : 0);
+        const moving = !st.seated && (fwd !== 0 || side !== 0);
+        if (moving) {
+          const speed = 2.6 * dt;
+          const sinY = Math.sin(st.yaw);
+          const cosY = Math.cos(st.yaw);
+          const vx = -sinY * fwd + cosY * side;
+          const vz = -cosY * fwd - sinY * side;
+          const len = Math.hypot(vx, vz) || 1;
+          st.x = THREE.MathUtils.clamp(st.x + (vx / len) * speed, -18, 18);
+          st.z = THREE.MathUtils.clamp(st.z + (vz / len) * speed, 1.85, 16.5);
+          st.bob += dt * 9.5;
+        }
+        const ground = st.z < 4.2 ? FP : 0.0;
+        const targetY = st.seated ? st.seatY : ground + 1.56;
+        const bobY = moving ? Math.sin(st.bob) * 0.028 : Math.sin(t * 1.4) * 0.005;
+        camera.position.set(st.x, targetY + bobY, st.z);
+        camera.rotation.order = "YXZ";
+        camera.rotation.set(st.pitch, st.yaw, 0);
+
+        // Sip animation + liquid level
+        if (sipAnimRef.current > 0) {
+          sipAnimRef.current = Math.max(0, sipAnimRef.current - dt * 1.15);
+        }
+        const sipLift = Math.sin(sipAnimRef.current * Math.PI);
+        const lvl = teaLevelRef.current;
+        hgTea.visible = lvl > 0.02;
+        hgFoam.visible = lvl > 0.02;
+        hgTea.scale.y = Math.max(0.05, lvl);
+        hgFoam.position.y = 0.01 + 0.053 * lvl;
+        handGlass.position.set(
+          0.19 - sipLift * 0.14 + (moving ? Math.cos(st.bob * 0.5) * 0.006 : 0),
+          -0.18 + sipLift * 0.13 + (moving ? Math.sin(st.bob) * 0.008 : Math.sin(t * 1.6) * 0.003),
+          -0.44 + sipLift * 0.14
+        );
+        handGlass.rotation.set(0.08 + sipLift * 0.55, -0.2, 0.08 - sipLift * 0.12);
+
+        // Khari puff dunking into cutting chai glass!
+        if (khariAnimRef.current > 0) {
+          khariAnimRef.current = Math.max(0, khariAnimRef.current - dt * 1.1);
+        }
+        const dunk = Math.sin(khariAnimRef.current * Math.PI);
+        handKhari.position.set(
+          -0.2 + dunk * 0.36,
+          -0.17 + dunk * 0.04 - Math.sin(khariAnimRef.current * Math.PI * 2) * 0.025 * dunk,
+          -0.42
+        );
+        handKhari.rotation.set(0.15 + dunk * 0.4, 0.35, -0.18 - dunk * 0.65);
+
+        // Vendor greeting when customer approaches the counter
+        const distVendor = Math.hypot(st.x - -1.75, st.z - 0.53);
+        const shouldGreet = distVendor < 3.8;
+        if (shouldGreet !== vendorGreetRef.current) {
+          vendorGreetRef.current = shouldGreet;
+          setVendorGreeting(shouldGreet);
+          world.setVendorGreet(shouldGreet);
+        }
+      } else {
+        controls.enabled = true;
+        handGlass.visible = false;
+        handKhari.visible = false;
+        rideBar.visible = false;
+        if (f) {
+          tmpA.set(f.pos[0], f.pos[1], f.pos[2]);
+          tmpB.set(f.target[0], f.target[1], f.target[2]);
+          const k = 1 - Math.exp(-dt * 3.2);
+          camera.position.lerp(tmpA, k);
+          controls.target.lerp(tmpB, k);
+          if (camera.position.distanceTo(tmpA) < 0.05 && controls.target.distanceTo(tmpB) < 0.05) flightRef.current = null;
+        }
+
+        // gentle left-right sway instead of a full orbit (the stall has a wall behind it)
+        const az = controls.getAzimuthalAngle();
+        if (az > 0.85) swayDir = 1;
+        else if (az < -0.5) swayDir = -1;
+        controls.autoRotateSpeed = 0.45 * swayDir;
+        controls.autoRotate =
+          !prefersReducedMotion &&
+          autoRotateRef.current &&
+          !flightRef.current &&
+          presetKeyRef.current !== "street" &&
+          presetKeyRef.current !== "market" &&
+          presetKeyRef.current !== "aerial" &&
+          performance.now() > resumeAutoAt;
+        controls.update();
+
+        // keep the viewer on the street side of the wall, inside the plaza
+        const tg = controls.target;
+        tg.x = THREE.MathUtils.clamp(tg.x, -30, 30);
+        tg.z = THREE.MathUtils.clamp(tg.z, -1.0, 7);
+        tg.y = THREE.MathUtils.clamp(tg.y, 0.2, 12);
+        camera.position.x = THREE.MathUtils.clamp(camera.position.x, -55, 55);
+        camera.position.z = THREE.MathUtils.clamp(camera.position.z, -0.6, 21);
+        camera.position.y = THREE.MathUtils.clamp(camera.position.y, 0.5, 30);
       }
 
-      // gentle left-right sway instead of a full orbit (the stall has a wall behind it)
-      const az = controls.getAzimuthalAngle();
-      if (az > 0.85) swayDir = 1;
-      else if (az < -0.5) swayDir = -1;
-      controls.autoRotateSpeed = 0.45 * swayDir;
-      controls.autoRotate =
-        !prefersReducedMotion &&
-        autoRotateRef.current &&
-        !flightRef.current &&
-        presetKeyRef.current !== "street" &&
-        presetKeyRef.current !== "market" &&
-        presetKeyRef.current !== "aerial" &&
-        performance.now() > resumeAutoAt;
-      controls.update();
-
-      // keep the viewer on the street side of the wall, inside the plaza
-      const tg = controls.target;
-      tg.x = THREE.MathUtils.clamp(tg.x, -30, 30);
-      tg.z = THREE.MathUtils.clamp(tg.z, -1.0, 7);
-      tg.y = THREE.MathUtils.clamp(tg.y, 0.2, 12);
-      camera.position.x = THREE.MathUtils.clamp(camera.position.x, -55, 55);
-      camera.position.z = THREE.MathUtils.clamp(camera.position.z, -0.6, 21);
-      camera.position.y = THREE.MathUtils.clamp(camera.position.y, 0.5, 30);
-
       world.update(t, dt, prefersReducedMotion);
-      renderer.render(scene, camera);
+      if (composer) composer.render();
+      else renderer.render(scene, camera);
     };
 
     animate();
@@ -3867,15 +5795,21 @@ export default function TeaStallScene3D({
       controls.removeEventListener("start", onControlsStart);
       controls.removeEventListener("end", onControlsEnd);
       renderer.domElement.removeEventListener("pointerdown", onPointerDown);
-      renderer.domElement.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
       controls.dispose();
       world.dispose();
       worldRef.current = null;
+      rendererRef.current = null;
+      if (composer) composer.dispose();
       envRT.dispose();
       pmrem.dispose();
       signTex.dispose();
       patiyuTex.dispose();
       menuTex.dispose();
+      speedoTex.dispose();
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);
@@ -3901,8 +5835,14 @@ export default function TeaStallScene3D({
       {webglSupported ? (
         <div ref={mountRef} className="w-full h-full cursor-grab active:cursor-grabbing" />
       ) : (
-        <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-b from-stone-900 via-amber-950/70 to-stone-950 text-amber-100 p-6 overflow-y-auto">
-          <div className="w-full max-w-md rounded-3xl bg-stone-950/85 border-2 border-amber-500/40 shadow-2xl p-6 text-center space-y-4">
+        <div className="relative w-full h-full flex flex-col items-center justify-center bg-stone-950 text-amber-100 p-6 overflow-y-auto">
+          <img
+            src="/stall-poster.jpg"
+            alt={vendorName || "Chai Stall"}
+            className="absolute inset-0 w-full h-full object-cover opacity-55"
+          />
+          <div className="absolute inset-0 bg-gradient-to-t from-stone-950 via-stone-950/55 to-stone-950/35" />
+          <div className="relative w-full max-w-md rounded-3xl bg-stone-950/80 backdrop-blur-md border border-amber-500/40 shadow-2xl p-6 text-center space-y-4">
             <div className="inline-flex items-center justify-center w-14 h-14 rounded-2xl bg-amber-500/20 border border-amber-400/40 text-amber-300">
               <Coffee className="w-8 h-8" />
             </div>
@@ -3928,11 +5868,21 @@ export default function TeaStallScene3D({
                 <div className="text-base font-black text-emerald-400">₹{grandTotalAmount.toLocaleString("en-IN")}</div>
               </div>
             </div>
-            <p className="text-[11px] text-stone-400">
-              {lang === "en"
-                ? "3D view is paused (enable Hardware Acceleration in Chrome for 3D)."
-                : "આ બ્રાઉઝરમાં 3D બંધ છે (Chrome માં Hardware Acceleration ચાલુ કરો)."}
-            </p>
+            <div className="flex flex-col items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => setWebglSupported(true)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-stone-950 text-xs font-black shadow-md transition active:scale-95"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>{lang === "en" ? "Retry 3D View" : "3D ફરી ચાલુ કરો"}</span>
+              </button>
+              <p className="text-[11px] text-stone-300/90">
+                {lang === "en"
+                  ? "If 3D stays off: Chrome Settings → System → turn ON Graphics Acceleration."
+                  : "જો 3D ચાલુ ન થાય: Chrome Settings → System → Graphics Acceleration ON કરો."}
+              </p>
+            </div>
           </div>
         </div>
       )}
@@ -3951,9 +5901,44 @@ export default function TeaStallScene3D({
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap justify-end">
           {webglSupported && (
             <>
+              <button
+                type="button"
+                onClick={cycleMood}
+                className={hudBtn}
+                title={
+                  mood === "day"
+                    ? (lang === "en" ? "Day (click for Sunset)" : "સવાર (સાંજ માટે ક્લિક)")
+                    : mood === "sunset"
+                      ? (lang === "en" ? "Sunset (click for Night)" : "સાંજ (રાત માટે ક્લિક)")
+                      : (lang === "en" ? "Night (click for Day)" : "રાત (સવાર માટે ક્લિક)")
+                }
+                aria-label="Switch time of day"
+              >
+                {mood === "day" ? <Sun className="w-4 h-4 text-amber-300" /> : mood === "sunset" ? <Sunset className="w-4 h-4 text-orange-300" /> : <Moon className="w-4 h-4 text-sky-300" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => setRain((v) => !v)}
+                className={`${hudBtn} ${rain ? "!bg-sky-600/85 !border-sky-300/60 !text-white" : ""}`}
+                title={lang === "en" ? (rain ? "Stop rain" : "Monsoon rain") : rain ? "વરસાદ બંધ" : "વરસાદી મોડ"}
+                aria-label="Toggle rain"
+                aria-pressed={rain}
+              >
+                <CloudRain className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setSoundOn((v) => !v)}
+                className={`${hudBtn} ${soundOn ? "!bg-amber-600/85 !border-amber-300/60 !text-white" : ""}`}
+                title={lang === "en" ? (soundOn ? "Mute ambient sound" : "Ambient sound") : soundOn ? "સાઉન્ડ બંધ" : "સાઉન્ડ ચાલુ"}
+                aria-label="Toggle ambient sound"
+                aria-pressed={soundOn}
+              >
+                {soundOn ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
+              </button>
               <button
                 type="button"
                 onClick={() => setAutoRotate((v) => !v)}
@@ -3999,15 +5984,153 @@ export default function TeaStallScene3D({
         </div>
       </div>
 
+      {/* Vendor Welcome Greeting Bubble (shown when close in Customer View) */}
+      {webglSupported && activePreset === "customer" && vendorGreeting && (
+        <div className="pointer-events-none fixed left-1/2 -translate-x-1/2 top-20 z-20 px-4 py-2 rounded-2xl bg-amber-50/95 text-stone-900 border-2 border-amber-500 shadow-2xl text-xs sm:text-sm font-black flex items-center gap-2 animate-pulse">
+          <span>☕</span>
+          <span>{lang === "en" ? "Welcome! Fresh Kadak Masala Chai?" : "આવો સાહેબ, કડક મીઠી ચા આપું?"}</span>
+        </div>
+      )}
+
+      {/* Scooter Ride Controls (Speed / Brake / Horn) */}
+      {webglSupported && activePreset === "ride" && (
+        <div className="pointer-events-auto absolute right-4 bottom-20 z-20 flex flex-col gap-1.5 select-none">
+          <button
+            type="button"
+            onClick={playScooterHorn}
+            className="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-stone-950 text-xs font-black shadow-lg active:scale-95 flex items-center gap-1.5"
+          >
+            <span>📯</span>
+            <span>{lang === "en" ? "Horn (H)" : "હોર્ન (H)"}</span>
+          </button>
+          <button
+            type="button"
+            onPointerDown={() => setMoveKey("s", true)}
+            onPointerUp={() => setMoveKey("s", false)}
+            onPointerLeave={() => setMoveKey("s", false)}
+            className="px-3.5 py-2 rounded-xl bg-rose-600/90 hover:bg-rose-500 text-white text-xs font-black shadow-lg active:scale-95"
+          >
+            {lang === "en" ? "Brake (S)" : "બ્રેક (S)"}
+          </button>
+          <button
+            type="button"
+            onPointerDown={() => setMoveKey("w", true)}
+            onPointerUp={() => setMoveKey("w", false)}
+            onPointerLeave={() => setMoveKey("w", false)}
+            className="px-3.5 py-2 rounded-xl bg-emerald-600/90 hover:bg-emerald-500 text-white text-xs font-black shadow-lg active:scale-95"
+          >
+            {lang === "en" ? "Speed (W)" : "સ્પીડ (W)"}
+          </button>
+        </div>
+      )}
+
+      {/* First-Person Customer Action Controls (Sip + Dunk Khari + Sit/Stand + Walk D-Pad) */}
+      {webglSupported && activePreset === "customer" && (
+        <>
+          <div className="pointer-events-auto absolute right-4 bottom-20 z-20 flex flex-col gap-1.5 select-none">
+            <button
+              type="button"
+              onClick={triggerSip}
+              className="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-stone-950 text-xs font-black shadow-lg active:scale-95 flex items-center gap-1.5"
+            >
+              <span>{teaLevel <= 0.05 ? "🫗" : "☕"}</span>
+              <span>
+                {teaLevel <= 0.05
+                  ? (lang === "en" ? "Refill Chai" : "ચા ભરો")
+                  : (lang === "en" ? `Sip (${Math.round(teaLevel * 100)}%)` : `ઘૂંટ (${Math.round(teaLevel * 100)}%)`)}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={triggerKhariDunk}
+              className="px-3.5 py-2 rounded-xl bg-orange-600/90 hover:bg-orange-500 text-white text-xs font-black shadow-lg active:scale-95 flex items-center justify-center gap-1.5"
+            >
+              <span>🥐</span>
+              <span>{hasKhari ? (lang === "en" ? "Dunk Khari (K)" : "ખારી બોળો (K)") : (lang === "en" ? "Take Khari" : "ખારી લો")}</span>
+            </button>
+            <button
+              type="button"
+              onClick={toggleSit}
+              className="px-3.5 py-2 rounded-xl bg-stone-950/80 hover:bg-stone-900 border border-amber-400/40 text-amber-200 text-xs font-bold shadow-lg active:scale-95 flex items-center justify-center gap-1.5"
+            >
+              <span>{isSeated ? "🧍" : "🪑"}</span>
+              <span>
+                {isSeated
+                  ? (lang === "en" ? "Stand Up" : "ઉભા થાઓ")
+                  : (lang === "en" ? "Sit on Bench" : "બેન્ચ પર બેસો")}
+              </span>
+            </button>
+          </div>
+          {!isSeated && (
+            <div className="pointer-events-auto absolute left-4 bottom-20 z-20 flex flex-col items-center gap-1 select-none">
+          <button
+            type="button"
+            onPointerDown={() => setMoveKey("w", true)}
+            onPointerUp={() => setMoveKey("w", false)}
+            onPointerLeave={() => setMoveKey("w", false)}
+            onPointerCancel={() => setMoveKey("w", false)}
+            className="w-10 h-10 rounded-xl bg-stone-950/75 hover:bg-stone-900 border border-amber-400/40 text-amber-200 font-black text-base shadow-lg active:scale-95 flex items-center justify-center touch-none"
+            aria-label="Walk forward"
+          >
+            ↑
+          </button>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onPointerDown={() => setMoveKey("a", true)}
+              onPointerUp={() => setMoveKey("a", false)}
+              onPointerLeave={() => setMoveKey("a", false)}
+              onPointerCancel={() => setMoveKey("a", false)}
+              className="w-10 h-10 rounded-xl bg-stone-950/75 hover:bg-stone-900 border border-amber-400/40 text-amber-200 font-black text-base shadow-lg active:scale-95 flex items-center justify-center touch-none"
+              aria-label="Walk left"
+            >
+              ←
+            </button>
+            <button
+              type="button"
+              onPointerDown={() => setMoveKey("s", true)}
+              onPointerUp={() => setMoveKey("s", false)}
+              onPointerLeave={() => setMoveKey("s", false)}
+              onPointerCancel={() => setMoveKey("s", false)}
+              className="w-10 h-10 rounded-xl bg-stone-950/75 hover:bg-stone-900 border border-amber-400/40 text-amber-200 font-black text-base shadow-lg active:scale-95 flex items-center justify-center touch-none"
+              aria-label="Walk backward"
+            >
+              ↓
+            </button>
+            <button
+              type="button"
+              onPointerDown={() => setMoveKey("d", true)}
+              onPointerUp={() => setMoveKey("d", false)}
+              onPointerLeave={() => setMoveKey("d", false)}
+              onPointerCancel={() => setMoveKey("d", false)}
+              className="w-10 h-10 rounded-xl bg-stone-950/75 hover:bg-stone-900 border border-amber-400/40 text-amber-200 font-black text-base shadow-lg active:scale-95 flex items-center justify-center touch-none"
+              aria-label="Walk right"
+            >
+              →
+            </button>
+          </div>
+        </div>
+          )}
+        </>
+      )}
+
       {/* Gesture hint */}
       {webglSupported && (
         <div
           className={`pointer-events-none absolute left-1/2 -translate-x-1/2 bottom-36 sm:bottom-32 max-w-[92%] px-3.5 py-2 rounded-2xl bg-stone-950/75 backdrop-blur-md border border-amber-500/25 text-[11px] sm:text-xs font-semibold text-amber-100/90 text-center shadow-lg transition-opacity duration-700 ${hintVisible ? "opacity-100" : "opacity-0"
             }`}
         >
-          {lang === "en"
-            ? "Drag to look around • Scroll / pinch to zoom • Right-drag or two fingers to move • Double-tap to focus"
-            : "ફેરવવા ખેંચો • ઝૂમ માટે સ્ક્રોલ / પિંચ • ખસેડવા બે આંગળી • ફોકસ માટે ડબલ-ટૅપ"}
+          {activePreset === "ride"
+            ? (lang === "en"
+                ? "Scooter Ride Mode • Drag to look around as you cruise past the Chai Tapri"
+                : "સ્કૂટર રાઈડ મોડ • ચાલતી રાઈડમાં આજુબાજુ જોવા ડ્રેગ કરો")
+            : activePreset === "customer"
+              ? (lang === "en"
+                  ? "WASD / Arrows to walk • E / Space to Sip • Click bench to Sit • Drag to Look"
+                  : "ચાલવા WASD / Arrows • ઘૂંટ માટે E / Space • બેસવા બેન્ચ પર ક્લિક કરો • ડ્રેગ કરો")
+              : (lang === "en"
+                  ? "Drag to look around • Scroll / pinch to zoom • Right-drag or two fingers to move • Double-tap to focus"
+                  : "ફેરવવા ખેંચો • ઝૂમ માટે સ્ક્રોલ / પિંચ • ખસેડવા બે આંગળી • ફોકસ માટે ડબલ-ટૅપ")}
         </div>
       )}
 
